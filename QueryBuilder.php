@@ -3050,10 +3050,13 @@ class QueryBuilder {
 
             $map = [];
             foreach ($query->get() as $rel) {
-                $map[$rel->$ownerKey] = $rel;
+                $key = $rel->$ownerKey;
+                if ($key !== null) {
+                    $map[$key] = $rel;
+                }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $map[$m->$foreignKey] ?? null);
+                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$foreignKey));
             }
             return;
         }
@@ -3107,12 +3110,13 @@ class QueryBuilder {
             $map = [];
             foreach ($query->get() as $rel) {
                 // Keep only the first match (hasOne semantics)
-                if (!isset($map[$rel->$foreignKey])) {
-                    $map[$rel->$foreignKey] = $rel;
+                $key = $rel->$foreignKey;
+                if ($key !== null && !isset($map[$key])) {
+                    $map[$key] = $rel;
                 }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $map[$m->$localKey] ?? null);
+                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3194,12 +3198,13 @@ class QueryBuilder {
             $map = [];
             foreach ($query->get() as $rel) {
                 // Keep only the first match per parent (hasOneOfMany semantics)
-                if (!isset($map[$rel->$foreignKey])) {
-                    $map[$rel->$foreignKey] = $rel;
+                $key = $rel->$foreignKey;
+                if ($key !== null && !isset($map[$key])) {
+                    $map[$key] = $rel;
                 }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $map[$m->$localKey] ?? null);
+                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3250,10 +3255,13 @@ class QueryBuilder {
 
             $grouped = [];
             foreach ($query->get() as $rel) {
-                $grouped[$rel->$foreignKey][] = $rel;
+                $key = $rel->$foreignKey;
+                if ($key !== null) {
+                    $grouped[$key][] = $rel;
+                }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($grouped[$m->$localKey] ?? [], $relClass));
+                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
             }
             return;
         }
@@ -3345,7 +3353,7 @@ class QueryBuilder {
                 }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($grouped[$m->$localKey] ?? [], $relClass));
+                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
             }
             return;
         }
@@ -3391,7 +3399,7 @@ class QueryBuilder {
                 }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($grouped[$m->$localKey] ?? [], $relClass));
+                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
             }
             return;
         }
@@ -3436,7 +3444,7 @@ class QueryBuilder {
                 }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $map[$m->$localKey] ?? null);
+                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3464,12 +3472,13 @@ class QueryBuilder {
             $map = [];
             foreach ($query->get() as $rel) {
                 // Keep only the first match per parent (hasOne-style semantics).
-                if (!isset($map[$rel->$morphId])) {
-                    $map[$rel->$morphId] = $rel;
+                $key = $rel->$morphId;
+                if ($key !== null && !isset($map[$key])) {
+                    $map[$key] = $rel;
                 }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $map[$m->$localKey] ?? null);
+                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3495,10 +3504,13 @@ class QueryBuilder {
 
             $grouped = [];
             foreach ($query->get() as $rel) {
-                $grouped[$rel->$morphId][] = $rel;
+                $key = $rel->$morphId;
+                if ($key !== null) {
+                    $grouped[$key][] = $rel;
+                }
             }
             foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($grouped[$m->$localKey] ?? [], $relClass));
+                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
             }
             return;
         }
@@ -3546,10 +3558,13 @@ class QueryBuilder {
 
                 $map = [];
                 foreach ($query->get() as $rel) {
-                    $map[$rel->$ownerKey] = $rel;
+                    $key = $rel->$ownerKey;
+                    if ($key !== null) {
+                        $map[$key] = $rel;
+                    }
                 }
                 foreach ($group as $m) {
-                    $m->setEagerLoaded($relation, $map[$m->$morphId] ?? null);
+                    $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$morphId));
                 }
             }
             return;
@@ -3573,6 +3588,13 @@ class QueryBuilder {
             return;
         }
         $query->select(array_values(array_unique(array_merge($keyColumns, $columns))));
+    }
+
+    /**
+     * A null relationship key never matches a row, including one keyed by ''.
+     */
+    private function lookupRelation(array $dictionary, $key, $default = null) {
+        return $key === null ? $default : ($dictionary[$key] ?? $default);
     }
 
     /**
@@ -3659,7 +3681,7 @@ class QueryBuilder {
 
             $counts = $this->fetchGroupedCounts($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $counts[$m->$localKey] ?? 0);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
             }
             return;
         }
@@ -3690,7 +3712,7 @@ class QueryBuilder {
 
             $counts = $this->fetchGroupedCounts($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $counts[$m->$foreignKey] ?? 0);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$foreignKey, 0));
             }
             return;
         }
@@ -3724,7 +3746,7 @@ class QueryBuilder {
 
             $counts = $this->fetchGroupedCounts($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $counts[$m->$localKey] ?? 0);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
             }
             return;
         }
@@ -3756,7 +3778,7 @@ class QueryBuilder {
 
             $counts = $this->fetchGroupedCounts($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $counts[$m->$localKey] ?? 0);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
             }
             return;
         }
@@ -3783,7 +3805,7 @@ class QueryBuilder {
 
             $counts = $this->fetchGroupedCounts($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $counts[$m->$localKey] ?? 0);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
             }
             return;
         }
@@ -3884,7 +3906,7 @@ class QueryBuilder {
 
             $map = $this->fetchGroupedAggregates($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $map[$m->$localKey] ?? null);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3913,7 +3935,7 @@ class QueryBuilder {
 
             $map = $this->fetchGroupedAggregates($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $map[$m->$foreignKey] ?? null);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$foreignKey));
             }
             return;
         }
@@ -3944,7 +3966,7 @@ class QueryBuilder {
 
             $map = $this->fetchGroupedAggregates($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $map[$m->$localKey] ?? null);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3973,7 +3995,7 @@ class QueryBuilder {
 
             $map = $this->fetchGroupedAggregates($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $map[$m->$localKey] ?? null);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -3997,7 +4019,7 @@ class QueryBuilder {
 
             $map = $this->fetchGroupedAggregates($query);
             foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $map[$m->$localKey] ?? null);
+                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
             }
             return;
         }
@@ -5229,7 +5251,7 @@ class QueryBuilder {
         foreach ($rows as $row) {
             $value = $row[$columnKey] ?? null;
             if ($keyKey !== null) {
-                $results[$row[$keyKey] ?? null] = $value;
+                $results[$row[$keyKey] ?? ''] = $value;
             } else {
                 $results[] = $value;
             }

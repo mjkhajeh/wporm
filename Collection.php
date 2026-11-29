@@ -27,7 +27,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      */
     public function after($value, $strict = true)
     {
-        $index = array_search($value, $this->items, $strict);
+        $index = array_search($value, array_values($this->items), $strict);
         if ($index === false) {
             return new static([], $this->modelClass);
         }
@@ -36,7 +36,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
 
     public function toArray() {
         return array_map(function($item) {
-            return method_exists($item, 'toArray') ? $item->toArray() : (array)$item;
+            return is_object($item) && method_exists($item, 'toArray') ? $item->toArray() : (array)$item;
         }, $this->items);
     }
 
@@ -108,21 +108,21 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
     }
     // ArrayAccess
     public function offsetExists($offset): bool {
-        return isset($this->items[$offset]);
+        return isset($this->items[Helpers::arrayKey($offset)]);
     }
     #[\ReturnTypeWillChange]
     public function offsetGet($offset) {
-        return isset($this->items[$offset]) ? $this->items[$offset] : null;
+        return $this->items[Helpers::arrayKey($offset)] ?? null;
     }
     public function offsetSet($offset, $value): void {
         if (is_null($offset)) {
             $this->items[] = $value;
         } else {
-            $this->items[$offset] = $value;
+            $this->items[Helpers::arrayKey($offset)] = $value;
         }
     }
     public function offsetUnset($offset): void {
-        unset($this->items[$offset]);
+        unset($this->items[Helpers::arrayKey($offset)]);
     }
 
     /**
@@ -167,20 +167,19 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
     }
 
     /**
-     * Pluck a value from each item in the collection (uses wp_list_pluck if available).
+     * Pluck a value from each item, optionally indexing the results by another field.
      * @param string $key
      * @param string|null $indexKey
      * @return array
      */
     public function pluck($key, $indexKey = null) {
-        if (function_exists('wp_list_pluck')) {
+        if (!$indexKey && function_exists('wp_list_pluck')) {
             return wp_list_pluck($this->toArray(), $key, $indexKey);
         }
         $results = [];
-        foreach ($this->items as $item) {
-            $array = method_exists($item, 'toArray') ? $item->toArray() : (array)$item;
+        foreach ($this->toArray() as $array) {
             if ($indexKey !== null && isset($array[$indexKey])) {
-                $results[$array[$indexKey]] = $array[$key] ?? null;
+                $results[Helpers::arrayKey($array[$indexKey])] = $array[$key] ?? null;
             } else {
                 $results[] = $array[$key] ?? null;
             }
@@ -451,6 +450,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
 
         $items = [];
         foreach ($keys as $key) {
+            $key = Helpers::arrayKey($key);
             if (array_key_exists($key, $this->items)) {
                 $items[$key] = $this->items[$key];
             }
@@ -471,7 +471,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
 
         $items = $this->items;
         foreach ($keys as $key) {
-            unset($items[$key]);
+            unset($items[Helpers::arrayKey($key)]);
         }
         return new static($items, $this->modelClass);
     }
@@ -558,7 +558,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
             return $this;
         }
 
-        $this->items = array_merge([$key => $value], $this->items);
+        $this->items = array_merge([Helpers::arrayKey($key) => $value], $this->items);
         return $this;
     }
 
@@ -808,13 +808,10 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
         $groups = [];
         foreach ($this->items as $item) {
             $groupKey = $this->valueFor($item, $key);
-            // Coerce to a string-safe array key (objects/null would error otherwise).
             if (is_object($groupKey) || is_array($groupKey)) {
                 $groupKey = (string) json_encode($groupKey);
-            } elseif ($groupKey === null) {
-                $groupKey = '';
             }
-            $groups[$groupKey][] = $item;
+            $groups[Helpers::arrayKey($groupKey)][] = $item;
         }
         return new static(array_map(fn($g) => new static($g, $this->modelClass), $groups), $this->modelClass);
     }
@@ -838,7 +835,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
             if (is_object($itemKey) || is_array($itemKey)) {
                 $itemKey = (string) json_encode($itemKey);
             }
-            $result[$itemKey] = $item;
+            $result[Helpers::arrayKey($itemKey)] = $item;
         }
         return new static($result, $this->modelClass);
     }
@@ -867,9 +864,9 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
                 } elseif (is_array($item)) {
                     $hash = json_encode($item);
                 } else {
-                    $hash = $item;
+                    $hash = Helpers::arrayKey($item);
                 }
-                if (!array_key_exists($hash, $seen)) {
+                if (!isset($seen[$hash])) {
                     $seen[$hash] = true;
                     $result[$itemKey] = $item;
                 }
@@ -881,7 +878,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
         foreach ($this->items as $itemKey => $item) {
             $value = $this->valueFor($item, $key);
             $hash = is_scalar($value) || $value === null ? (string) $value : json_encode($value);
-            if (!array_key_exists($hash, $seen)) {
+            if (!isset($seen[$hash])) {
                 $seen[$hash] = true;
                 $result[$itemKey] = $item;
             }
@@ -979,6 +976,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return mixed
      */
     public function pull($key, $default = null) {
+        $key = Helpers::arrayKey($key);
         if (!array_key_exists($key, $this->items)) {
             return $default;
         }
@@ -997,7 +995,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return $this
      */
     public function put($key, $value) {
-        $this->items[$key] = $value;
+        $this->items[Helpers::arrayKey($key)] = $value;
         return $this;
     }
 

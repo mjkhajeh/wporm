@@ -88,6 +88,8 @@ WPORM is a lightweight Object-Relational Mapping (ORM) library for WordPress plu
 
 ## Installation
 
+WPORM supports PHP 7.4 through PHP 8.5.
+
 ### With Composer (Recommended)
 You can install WPORM via Composer. In your plugin or theme directory, run:
 

@@ -2,6 +2,14 @@
 namespace MJ\WPORM;
 
 class Helpers {
+    /**
+     * Convert nullable, boolean, and fractional keys to their PHP array offsets.
+     * @internal
+     */
+    public static function arrayKey($key) {
+        return is_float($key) || is_bool($key) ? (int) $key : ($key ?? '');
+    }
+
     public static function class_basename($class) {
         return basename(str_replace('\\', '/', $class));
     }

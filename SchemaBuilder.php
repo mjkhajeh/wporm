@@ -9,7 +9,7 @@ class SchemaBuilder
     protected wpdb $db;
     protected string $prefix;
 
-    public function __construct(wpdb $db = null)
+    public function __construct(?wpdb $db = null)
     {
         if( $db === null ) {
             global $wpdb;

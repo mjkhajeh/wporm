@@ -59,7 +59,11 @@ class LazyCollection implements \IteratorAggregate, \Countable {
      * @return array
      */
     public function all() {
-        return iterator_to_array($this->getIterator());
+        $items = [];
+        foreach ($this as $key => $value) {
+            $items[Helpers::arrayKey($key)] = $value;
+        }
+        return $items;
     }
 
     /**
@@ -542,7 +546,7 @@ class LazyCollection implements \IteratorAggregate, \Countable {
         return new static(function () use ($source, $size) {
             $items = [];
             foreach ($source as $key => $value) {
-                $items[$key] = $value;
+                $items[Helpers::arrayKey($key)] = $value;
                 if (count($items) === $size) {
                     yield new static($items, $this->modelClass);
                     $items = [];
@@ -608,7 +612,7 @@ class LazyCollection implements \IteratorAggregate, \Countable {
     public function toArray() {
         $result = [];
         foreach ($this as $key => $item) {
-            $result[$key] = is_object($item) && method_exists($item, 'toArray')
+            $result[Helpers::arrayKey($key)] = is_object($item) && method_exists($item, 'toArray')
                 ? $item->toArray()
                 : (is_array($item) ? $item : (array) $item);
         }

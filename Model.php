@@ -1565,7 +1565,7 @@ protected function castSet($key, $value) {
 			// Map each relation to its loaded model.
 			foreach ($relations as $r) {
 				$fkValue = $fks[$r['foreignKey']] ?? null;
-				$this->setEagerLoaded($r['relation'], $index[$fkValue] ?? null);
+				$this->setEagerLoaded($r['relation'], $fkValue === null ? null : ($index[$fkValue] ?? null));
 			}
 		}
 
@@ -2650,9 +2650,7 @@ public function forceDelete() {
             if ($data instanceof \MJ\WPORM\Collection) {
                 $attributes[$relation] = $data->toArray();
             } elseif (is_array($data)) {
-                $attributes[$relation] = array_map(function($item) {
-                    return method_exists($item, 'toArray') ? $item->toArray() : (array)$item;
-                }, $data);
+                $attributes[$relation] = (new Collection($data))->toArray();
             } elseif (is_object($data) && method_exists($data, 'toArray')) {
                 $attributes[$relation] = $data->toArray();
             } else {
