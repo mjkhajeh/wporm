@@ -161,11 +161,26 @@ try {
     check($grouped->paginate(1, 9)['from'] === null, 'Report an empty page range');
     $union = Entry::select('id')->where('id', 2)->unionAll(Entry::select('id')->where('id', 3));
     check($union->count() === 2 && $union->sum('id') == 5 && $union->pluck('id') === ['2', '3'], 'Preserve union projections and bindings');
+    check($union->lazy(1)->pluck('id')->all() === ['2', '3'], 'Page a union using the output primary key');
     $joined = DB::table($entries)->join($children, function ($join) use ($entries, $children) {
         $join->whereColumn("$entries.id", "$children.entry_id")->where("$children.enabled", 1);
     })->where("$entries.id", 1);
     check($joined->count() === 2, 'Bind JOIN values before WHERE values');
     check(Entry::orderBy('id')->offset(1)->limit(1)->lazy(2)->pluck('id')->all() === ['2'], 'Respect limits and offsets across lazy pages');
+    $builder = Entry::orderBy('id', 'desc')->offset(1)->limit(2);
+    $before = $wpdb->num_queries;
+    $stream = $builder->lazy(1);
+    $builder->offset(0)->limit(1);
+    check($wpdb->num_queries === $before, 'Creating a lazy stream issues no data query');
+    check($stream->take(1)->pluck('id')->all() === ['2'] && $wpdb->num_queries === $before + 1, 'Stop at a page boundary without fetching ahead');
+    check($stream->pluck('id')->all() === ['2', '1'] && $builder->pluck('id') === ['3'], 'Replay the captured window and preserve the reused builder');
+    check(Entry::lazy(2)->take(-2)->map(fn($item) => $item->id)->all() === [1 => '2', 2 => '3'], 'Keep the last items and their stream keys across pages');
+    $before = $wpdb->num_queries;
+    try {
+        DB::table($entries)->lazy(2);
+        throw new \LogicException('An unordered raw lazy query should fail immediately');
+    } catch (\RuntimeException $expected) {}
+    check($wpdb->num_queries === $before, 'Reject an unordered raw query before querying the database');
 
     try {
         DB::transaction(function () {

@@ -893,7 +893,9 @@ foreach (User::lazy() as $user) {
 }
 ```
 
-The default page size is 1000; a size below 1 throws `InvalidArgumentException`. Each page uses the normal `get()` hydration path, including eager loads and `retrieved` events. The returned `MJ\WPORM\LazyCollection` supports lazy `map()`, `filter()`, `take()`, `each()`, `pluck()`, and other transformations; use `collect()` or `all()` to materialize it. This is WPORM's own implementation and does not require Laravel or expose Laravel's exact full API. Iteration uses `LIMIT`/`OFFSET`; add a deterministic `orderBy()` when order matters. As with Eloquent `lazy()`, changing which rows match or their ordering during iteration can cause records to be skipped; use key-based pagination for that workflow.
+The default page size is 1000. A size below 1 throws `InvalidArgumentException`. Model queries default to ascending primary-key order. Raw table queries require an explicit order, for example `DB::table('posts')->orderBy('ID')->lazy(500)`.
+
+Each traversal starts with the offset and limit set when you called `lazy()`. Each page uses `get()`, including eager loading and `retrieved` events. Changing which rows match or their order during iteration can cause offset paging to skip or repeat records.
 
 ### LazyCollection
 

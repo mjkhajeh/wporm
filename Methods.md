@@ -1706,8 +1706,9 @@ results as one stream, fetching up to `$chunkSize` records per query. It
 supports lazy transformations such as `map()`, `filter()`, `take()`,
 `flatMap()`, `pluck()`, and `chunk()`, as well as terminal operations such as
 `all()`, `collect()`, `first()`, `reduce()`, and `sum()`. Query execution is
-deferred until iteration begins. The query is cloned for paging, so its
-limit/offset and soft-delete state are not changed on the original builder.
+deferred until iteration begins. Calling `lazy()` captures the current
+`offset()` and `limit()` for each traversal. WPORM pages a clone, so a later
+query on the original builder retains its own offset and limit.
 Each page is obtained through `get()`, preserving eager loading and
 `retrieved` events. Throws `InvalidArgumentException` if `$chunkSize` is less
 than 1. Available through both `QueryBuilder` and the model's static query
@@ -1732,9 +1733,10 @@ foreach (User::lazy() as $user) {
 ```
 
 **Notes:**
-- Applies `LIMIT`/`OFFSET` paging and fetches one additional page when the
-  previous page was full, to detect the end of the result set.
-- Add an `orderBy()` when stable ordering matters.
+- Uses `LIMIT` and `OFFSET` for paging. A full final page triggers one more read to detect the end unless the stream has reached an explicit limit.
+- Model queries default to ascending primary-key order. Raw `DB::table()` queries require an explicit order before `lazy()` and throw `RuntimeException` if it is missing.
+- When a union omits or renames the primary key, pass a column from the union's output to `orderBy()`.
+- `take(2)` stops after two items. `take(-2)` reads to the end and keeps the last two items with their original keys.
 - Like Eloquent's `lazy()`, offset paging can skip or repeat records if the
   result set changes during iteration. Prefer key-based pagination when
   modifying records in a way that affects the query.

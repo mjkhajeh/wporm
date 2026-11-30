@@ -181,7 +181,7 @@ class LazyCollection implements \IteratorAggregate, \Countable {
     }
 
     /**
-     * Yield at most the requested number of items.
+     * Yield the first items for a positive limit, or the last items for a negative limit.
      *
      * @return static
      */
@@ -190,7 +190,21 @@ class LazyCollection implements \IteratorAggregate, \Countable {
         $source = $this;
 
         return new static(function () use ($source, $limit) {
-            if ($limit <= 0) {
+            if ($limit < 0) {
+                $size = -$limit;
+                $tail = new \SplQueue();
+                foreach ($source as $key => $value) {
+                    if ($tail->count() === $size) {
+                        $tail->dequeue();
+                    }
+                    $tail->enqueue([$key, $value]);
+                }
+                foreach ($tail as [$key, $value]) {
+                    yield $key => $value;
+                }
+                return;
+            }
+            if ($limit === 0) {
                 return;
             }
 

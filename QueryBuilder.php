@@ -3250,9 +3250,7 @@ class QueryBuilder {
         $query = clone $this;
         $remaining = $this->limit;
         $offset = $this->offset ?? 0;
-        if (!$query->orders && $this->model instanceof Model) {
-            $query->orderBy($this->table . '.' . $this->model->getPrimaryKey());
-        }
+        $query->addDefaultPageOrder();
         while ($remaining === null || $remaining > 0) {
             $limit = $remaining === null ? $size : min($remaining, $size);
             $results = $query->limit($limit)->offset($offset)->get();
@@ -3261,6 +3259,7 @@ class QueryBuilder {
                 break;
             }
             yield $results;
+            unset($results);
             if ($count < $limit) {
                 break;
             }
@@ -3268,6 +3267,14 @@ class QueryBuilder {
             if ($remaining !== null) {
                 $remaining -= $count;
             }
+        }
+    }
+
+    private function addDefaultPageOrder(): void {
+        if (!$this->orders && $this->model instanceof Model) {
+            $key = $this->model->getPrimaryKey();
+            // A UNION's outer ORDER BY can only refer to output columns.
+            $this->orderBy($this->unions ? $key : $this->table . '.' . $key);
         }
     }
 
@@ -3314,6 +3321,7 @@ class QueryBuilder {
      * @param int $chunkSize Number of records to fetch per query
      * @return LazyCollection<int, Model|object>
      * @throws \InvalidArgumentException
+     * @throws \RuntimeException When a raw table query has no explicit order.
      */
     public function lazy($chunkSize = 1000): LazyCollection {
         $chunkSize = (int) $chunkSize;
@@ -3321,9 +3329,18 @@ class QueryBuilder {
             throw new \InvalidArgumentException('The chunk size must be greater than zero.');
         }
 
+        $this->addDefaultPageOrder();
+        if (!$this->orders) {
+            throw new \RuntimeException('Call orderBy() before lazy() on a table query.');
+        }
+        $offset = $this->offset;
+        $limit = $this->limit;
         $modelClass = $this->model instanceof Model ? get_class($this->model) : null;
-        return new LazyCollection(function () use ($chunkSize) {
-            return $this->lazyGenerator($chunkSize);
+        return new LazyCollection(function () use ($chunkSize, $offset, $limit) {
+            $query = clone $this;
+            $query->offset = $offset;
+            $query->limit = $limit;
+            return $query->lazyGenerator($chunkSize);
         }, $modelClass);
     }
 
@@ -3336,6 +3353,7 @@ class QueryBuilder {
             foreach ($results as $result) {
                 yield $result;
             }
+            unset($results);
         }
     }
 
