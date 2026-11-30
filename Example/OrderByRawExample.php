@@ -9,7 +9,7 @@ use MJ\WPORM\Model;
 $query = DB::table('products')
     ->select(['id','name'])
     ->where('price','>',10)
-    ->orderByRaw('FIELD(name, ?, ?)', ['Widget', 'Gadget'])
+    ->orderByRaw('FIELD(name, %s, %s)', ['Widget', 'Gadget'])
     ->setDebug(true);
 
 // Dump SQL (prepared) for inspection
@@ -24,7 +24,7 @@ class DemoProduct extends Model {
     protected $table = 'products';
 }
 
-$q = DemoProduct::query()->orderByRaw('FIELD(name, ?, ?)', ['Widget','Gadget'])->setDebug(true);
+$q = DemoProduct::query()->orderByRaw('FIELD(name, %s, %s)', ['Widget','Gadget'])->setDebug(true);
 $q->dumpSql();
 
 return true;

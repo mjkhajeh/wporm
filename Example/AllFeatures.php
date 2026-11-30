@@ -46,8 +46,7 @@ class User extends Model {
         return $this->hasMany(Post::class, 'user_id');
     }
     // Global scope example
-    protected static function boot() {
-        parent::boot();
+    protected static function booted() {
         static::addGlobalScope('active', function($query) {
             $query->where('verified', true);
         });

@@ -174,7 +174,9 @@ Post::addGlobalScope('active', ActiveScope::class);
 ## Constructor
 
 ### __construct(array $attributes = [])
-**Description:** Create a new model instance and fill it with the given attributes. This never queries the database — even if the primary key is present in `$attributes` — it only sets attributes in memory. Use `Model::find($id)` to load an existing record from the database. (The constructor does ensure the model's table exists, building it from `up(Blueprint $blueprint)` on first use per table.)
+**Description:** Create a new model instance and fill its attributes in memory. To load an existing row by primary key, use `Model::find($id)`.
+
+For a model that declares a table schema, the first use of that model class for a WordPress site prefix in a PHP request checks whether the table exists and creates it if needed. Subsequent queries and model instances reuse that check within the request. Models without a table definition, including the bundled WordPress core models, skip the existence query.
 
 **Example:**
 ```php
@@ -557,7 +559,7 @@ $users = User::query()->orderBy('created_at')->get(); // defaults to 'asc'
 
 **Example:**
 ```php
-$products = Product::query()->orderByRaw('FIELD(name, ?, ?)', ['Widget', 'Gadget'])->get();
+$products = Product::query()->orderByRaw('FIELD(name, %s, %s)', ['Widget', 'Gadget'])->get();
 ```
 
 ### reorder($column = null, $direction = 'asc')
@@ -914,17 +916,17 @@ $users = User::query()->where('votes', '>', 100)
 
 **Notes:**
 - Both sides of a `UNION`/`UNION ALL` must select the same number of columns — this is a SQL requirement, not specific to WPORM. When using the closure form, WPORM builds the second branch against the same model's default `*` selection unless you call `select()` inside the closure, so column counts match automatically in the common case.
-- `union()`/`unionAll()` apply only to read queries (`get()`, `first()`, `count()`, `pluck()`, `exists()`, aggregates, pagination). They are not meaningful for, and are not applied to, `update()`/`delete()`.
+- `union()`/`unionAll()` apply only to read queries (`get()`, `first()`, `count()`, `pluck()`, `exists()`, aggregates, pagination). Bulk writes on a union throw `LogicException` before executing SQL.
 - Soft-delete scoping (`withTrashed()`/`onlyTrashed()`, or the default "exclude soft-deleted rows" behavior) is applied independently to the outer query and to each union branch, exactly as if `get()` had been called on each one separately.
 
 ---
 
 ## Raw SQL Expressions
 
-These methods let you drop down to raw SQL for the SELECT, WHERE, GROUP BY, and HAVING clauses when the fluent builder doesn't (or can't cleanly) express what you need — e.g. SQL functions, computed columns, or vendor-specific syntax. Bindings use the same `%s`-style placeholders as the rest of WPORM and are passed straight through to `$wpdb->prepare()`, so they're just as safe as the regular query builder methods. Placeholders are substituted in the order their clause appears in the final SQL (SELECT → WHERE → GROUP BY → HAVING → ORDER BY), so you don't need to worry about binding order across mixed raw/non-raw calls.
+These methods let you drop down to raw SQL for the SELECT, WHERE, GROUP BY, and HAVING clauses when the fluent builder doesn't (or can't cleanly) express what you need — e.g. SQL functions, computed columns, or vendor-specific syntax. Bindings use the same `%s`-style placeholders as the rest of WPORM and are passed straight through to `$wpdb->prepare()`, so they're just as safe as the regular query builder methods. Placeholders are substituted in the order their clause appears in the final SQL (SELECT → FROM → JOIN → WHERE → GROUP BY → HAVING → UNION → ORDER BY), so you don't need to worry about binding order across mixed raw/non-raw calls.
 
 ### selectRaw($sql, array $bindings = [])
-**Description:** Add a raw SQL expression to the SELECT clause, with optional bindings. Can be combined with `select()` and/or multiple `selectRaw()` calls — all are concatenated into the final SELECT list. If `select()` is never called, the default `*` selection is kept alongside the raw expression(s).
+**Description:** Add a raw SQL expression to the SELECT clause, with optional bindings. Can be combined with `select()` and/or multiple `selectRaw()` calls — all are concatenated into the final SELECT list. On a fresh builder, the first `selectRaw()` defines the projection. Use `select('*')->selectRaw(...)` to include all table columns alongside a computed value.
 
 **Example:**
 ```php
@@ -1172,7 +1174,7 @@ Model::query()->whereTime('created_at', '14:00:00')->get();
 ---
 
 ### wherePast($column)
-Add a WHERE column < CURDATE() clause to the query (date is in the past).
+Match timestamps earlier than the database’s current time.
 
 **Usage:**
 ```php
@@ -1182,7 +1184,7 @@ Model::query()->wherePast('created_at')->get();
 ---
 
 ### whereFuture($column)
-Add a WHERE column > CURDATE() clause to the query (date is in the future).
+Match timestamps later than the database’s current time.
 
 **Usage:**
 ```php
@@ -1602,7 +1604,7 @@ $email = User::query()->where('id', 1)->value('email');
 $emails = User::query()->pluck('email');
 $emailsById = User::query()->pluck('email', 'id'); // [1 => 'a@test.com', 2 => 'b@test.com', ...]
 ```
-> Note: This is the query-builder-level `pluck()`, which queries only the requested column(s) directly from the database. `Collection::pluck()` (see [Collections](./Readme.md#collections)) operates on an already-fetched collection of hydrated models instead.
+Query-builder `pluck()` runs one data query, requesting the value column and optional key. It returns the raw database values, including empty strings and SQL `NULL`. For repeated keys, the last row in query order supplies the value. The result array and WordPress's buffered rows use memory proportional to the number of matches. Calling `pluck()` on an already-loaded collection runs no query.
 
 ### exists()
 **Description:** Determine whether any rows match the current query. More efficient than `count() > 0` or checking `first()` since it short-circuits with `LIMIT 1`.
@@ -2389,7 +2391,7 @@ $users = User::query()
 ### withMin($relations, $column)
 ### withMax($relations, $column)
 
-**Description:** Eager-load a single aggregate value (SUM, AVG, MIN, or MAX) of a column from one or more relations onto every result, without loading the relation's actual records. Adds a `{relation}_{function}` float attribute to each model (e.g. `orders_sum_total` for `withSum('orders', 'total')`), computed via exactly one grouped query per relation — never one query per row. Available both as a static method on the model and as a `QueryBuilder` instance method.
+**Description:** Eager-load a single aggregate value (SUM, AVG, MIN, or MAX) of a column from one or more relations onto every result, without loading the relation's actual records. Adds a `{relation}_{function}` float attribute to each model (e.g. `orders_sum` for `withSum('orders', 'total')`), computed via exactly one grouped query per relation — never one query per row. Available both as a static method on the model and as a `QueryBuilder` instance method.
 
 The second argument is the column on the related table to aggregate.
 
@@ -2412,7 +2414,7 @@ withSum(['orders as completed_total' => function($q) { $q->where('status', 'comp
 // Single relation
 $users = User::withSum('orders', 'total')->get();
 foreach ($users as $user) {
-    echo $user->orders_sum_total;
+    echo $user->orders_sum;
 }
 
 // Multiple relations — one extra query per relation
@@ -2529,8 +2531,13 @@ $log = "Created user: {$user}";
 
 > `Collection` also implements `__toString()` for the same purpose — `echo $users;` is equivalent to `echo $users->toJson();`.
 
+### Updating a model instance
+
+`$model->update($attributes)` applies mass-assignment rules and saves the persisted row using its original primary key. It returns `false` for an unsaved instance. `Model::query()->where(...)->update($attributes)` updates all matching rows directly and sets the model’s modification timestamp when timestamps are enabled.
+
 ### getOriginal($key = null)
-**Description:** Get the original value(s) of the model's attributes.
+
+Returns the original attribute values keyed by column name, or the original value of one column. Configured casts apply to these values.
 
 **Example:**
 ```php
@@ -2641,7 +2648,7 @@ $user->forgetAttribute('_pivot_fk');
 ```
 
 ### fresh($with = [])
-**Description:** Re-fetch a fresh copy of the model from the database by primary key, returning a **new** instance — the current instance is left completely untouched (Eloquent-style). Bypasses global scopes (`newQueryWithoutScopes()`-equivalent), since refetching "this exact row" shouldn't be hidden by an unrelated global scope. Accepts an optional relation name or array of relation names to eager-load on the fresh instance, exactly like `with()`. Returns `null` if the row no longer exists (e.g. it was hard-deleted, or soft-deleted and excluded by the default scope).
+**Description:** Re-fetch a fresh copy of the model from the database by primary key, returning a **new** instance — the current instance is left completely untouched (Eloquent-style). Bypasses global scopes (`newQueryWithoutScopes()`-equivalent), since refetching "this exact row" shouldn't be hidden by an unrelated global scope. Accepts an optional relation name or array of relation names to eager-load on the fresh instance, exactly like `with()`. Returns `null` if the row no longer exists after permanent deletion.
 
 **Example:**
 ```php
@@ -2679,15 +2686,15 @@ $user === $user->refresh(); // true — returns $this, useful for chaining
 try {
     $user->refresh();
 } catch (\MJ\WPORM\ModelNotFoundException $e) {
-    // the row was deleted (or soft-deleted) elsewhere
+    // the row was permanently deleted elsewhere
 }
 ```
 
 **Notes (fresh() / refresh()):**
 - Both query strictly by primary key and ignore global scopes.
-- Neither applies `withTrashed()` — if the model is soft-deleted, `fresh()` returns `null` and `refresh()` throws, matching Eloquent's own `fresh()`/`refresh()` behavior.
+- Both include soft-deleted rows.
 - `fresh()` is non-destructive (returns a new object, current instance untouched); `refresh()` is in-place (mutates `$this`).
-- If the model has no primary key value, `fresh()` returns `null` and `refresh()` throws `ModelNotFoundException` immediately, without querying.
+- On an unsaved instance, `fresh()` returns `null` and `refresh()` returns the same instance.
 
 ### replicate(array $except = [])
 **Description:** Create a new, unsaved copy of the model with all attributes carried over except the primary key, timestamp columns, and soft-delete column (Eloquent-style). This is the standard way to duplicate a record — modify the clone, then `save()`. Accepts an optional array of additional attribute names to exclude from the clone. All attributes are copied directly, bypassing `$fillable`/`$guarded` mass-assignment protection, since the source data is already trusted.
@@ -2743,7 +2750,7 @@ $user->forceFill(['is_admin' => true]);
 ```
 
 ### $guarded
-**Description:** A blacklist of attribute names that may **not** be mass-assigned (default: `['id']`). Use `['*']` to block all mass assignment (in which case attributes must be set individually, e.g. `$user->name = 'Jane';`). `$guarded` is only consulted when `$fillable` is empty.
+**Description:** A blacklist of attribute names that may **not** be mass-assigned (default: `['id']`). Use `['*']` to block mass assignment. Explicit calls such as `$user->setAttribute('name', 'Jane')` bypass the guard. `$guarded` is only consulted when `$fillable` is empty.
 
 **Example:**
 ```php
@@ -3093,8 +3100,8 @@ All event classes live in the `MJ\WPORM\Events` namespace and extend `MJ\WPORM\E
 | `Events\Updated` | `updated` | after UPDATE |
 | `Events\Saving` | `saving` | before INSERT or UPDATE |
 | `Events\Saved` | `saved` | after INSERT or UPDATE |
-| `Events\Deleting` | `deleting` | before hard DELETE |
-| `Events\Deleted` | `deleted` | after hard DELETE |
+| `Events\Deleting` | `deleting` | before soft or permanent deletion |
+| `Events\Deleted` | `deleted` | after soft or permanent deletion |
 | `Events\SoftDeleting` | `softDeleting` | before soft delete |
 | `Events\SoftDeleted` | `softDeleted` | after soft delete |
 | `Events\Restoring` | `restoring` | before restore |
@@ -3226,8 +3233,8 @@ User::flushAllObservers();
 | `created` | after INSERT |
 | `updating` | before UPDATE |
 | `updated` | after UPDATE |
-| `deleting` | before hard DELETE |
-| `deleted` | after hard DELETE |
+| `deleting` | before soft or permanent deletion |
+| `deleted` | after soft or permanent deletion |
 | `softDeleting` | before soft delete |
 | `softDeleted` | after soft delete |
 | `restoring` | before restore |
@@ -3317,6 +3324,8 @@ User::query()->transaction(function() {
     Log::create(['action' => 'user_created']);
 });
 ```
+
+Nested WPORM transactions on the same WordPress connection use savepoints. A successful inner callback remains part of the outer transaction. A failed inner callback rolls back its own writes, allowing the outer callback to catch the exception and continue. Deadlock retries run at the outer transaction boundary.
 
 ### beginTransaction() / commit() / rollBack()
 **Description:** Low-level manual transaction control on a `QueryBuilder` instance. Prefer `DB::transaction()` for most cases — it guarantees cleanup even when a non-`\Exception` `\Throwable` is thrown. Use these only when you need to manage the transaction boundary explicitly across multiple steps.
@@ -3441,6 +3450,9 @@ $schema->dropColumns('users', ['nickname', 'legacy_email']);
 ## Pagination
 
 ### paginate($perPage = 15, $page = null)
+
+Page sizes must be positive. The total counts matching groups for grouped queries. An empty page has `null` for both `from` and `to`. An empty result set has a last page of 1.
+
 Returns a paginated result array with total count and page info:
 - `data`: Collection of results for the current page
 - `total`: Total number of records
@@ -3533,7 +3545,7 @@ $user->forceDeleteWith(['posts', 'comments']);
 ```
 
 ### restore()
-**Description:** Restores a soft-deleted model (sets `deleted_at` to null). Also available on QueryBuilder to restore multiple records.
+**Description:** Restores a soft-deleted model by writing SQL `NULL` or resetting its boolean flag. On a query builder, `restore()` updates the matching trashed rows and returns the affected row count.
 
 **Example:**
 ```php
@@ -3633,7 +3645,7 @@ class AuditLog extends Model {
 
     public function prunable() {
         // Prune records older than 90 days
-        return static::query()->where('created_at', '<', now()->subDays(90));
+        return static::query()->where('created_at', '<', current_datetime()->modify('-90 days'));
     }
 }
 
@@ -3665,7 +3677,7 @@ class AuditLog extends Model {
     use MassPrunable;
 
     public function prunable() {
-        return static::query()->where('created_at', '<', now()->subDays(90));
+        return static::query()->where('created_at', '<', current_datetime()->modify('-90 days'));
     }
 }
 

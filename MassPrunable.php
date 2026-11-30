@@ -35,6 +35,12 @@ trait MassPrunable
      */
     abstract public function prunable();
 
+    /** @return string The primary key column used to select each batch. */
+    abstract public function getPrimaryKey();
+
+    /** @return string The full table name for the model. */
+    abstract public function getTable();
+
     /**
      * Mass-prune old records matching the prunable() query.
      *
@@ -56,30 +62,23 @@ trait MassPrunable
         $total = 0;
         $pk = $instance->getPrimaryKey();
 
+        if ($chunkSize < 1) {
+            throw new \InvalidArgumentException('The prune chunk size must be positive.');
+        }
         do {
-            // Get a batch of IDs to delete
-            $ids = $query->clone()
-                ->select([$pk])
-                ->limit($chunkSize)
-                ->pluck($pk);
-
-            if (empty($ids)) {
-                break;
-            }
-
-            // Delete the batch using direct SQL
-            $deleted = static::query()
-                ->whereIn($pk, $ids)
-                ->delete();
-
+            $deleted = DB::transaction(function () use ($query, $pk, $chunkSize, $instance) {
+                $ids = $query->clone()->limit($chunkSize)->lockForUpdate()->pluck($pk);
+                if (!$ids) {
+                    return 0;
+                }
+                $count = DB::table($instance->getTable())->whereIn($pk, $ids)->delete();
+                if ($count === false) {
+                    throw new \RuntimeException('Failed to delete a batch of prunable records.');
+                }
+                return $count;
+            });
             $total += $deleted;
-
-            // If we got fewer than chunkSize, we're done
-            if ($deleted < $chunkSize) {
-                break;
-            }
-
-        } while (true);
+        } while ($deleted >= $chunkSize);
 
         return $total;
     }

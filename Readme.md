@@ -104,23 +104,14 @@ require_once __DIR__ . '/vendor/autoload.php';
 ```
 
 ### Manual Installation
-1. Place the `ORM` directory in your plugin folder.
-2. Include the ORM in your plugin bootstrap:
+
+Place the repository in an `ORM` directory inside your plugin, then load it from the plugin bootstrap.
 
 ```php
-require_once __DIR__ . '/ORM/Helpers.php';
-require_once __DIR__ . '/ORM/Events/ModelEvent.php';
-require_once __DIR__ . '/ORM/Events/Events.php';
-require_once __DIR__ . '/ORM/EventDispatcher.php';
-require_once __DIR__ . '/ORM/Model.php';
-require_once __DIR__ . '/ORM/QueryBuilder.php';
-require_once __DIR__ . '/ORM/Blueprint.php';
-require_once __DIR__ . '/ORM/SchemaBuilder.php';
-require_once __DIR__ . '/ORM/ColumnDefinition.php';
-require_once __DIR__ . '/ORM/DB.php';
-require_once __DIR__ . '/ORM/Collection.php';
-require_once __DIR__ . '/ORM/ModelNotFoundException.php';
+require_once __DIR__ . '/ORM/autoload.php';
 ```
+
+Run `php Example/AutoloadExample.php` from the repository root to check class loading with PHP alone. For examples that query the database, load WordPress first so `$wpdb` is available.
 
 ## Defining a Model
 Create a model class extending `MJ\WPORM\Model`:
@@ -195,6 +186,8 @@ try {
 ## Schema Management
 For the complete `SchemaBuilder` API, examples, and schema-inspection result
 formats, see the [SchemaBuilder guide](./SchemaBuilder.md).
+
+Models with a table definition in `up()` check for their table on first use per model class and site prefix in each PHP request. Later calls in the same request reuse the check. For zero existence queries on normal requests, create the table with `SchemaBuilder` during plugin activation or a schema migration and leave the model's `up()` empty.
 
 Create or update tables using the model's `up` method and the `SchemaBuilder`:
 
@@ -348,7 +341,7 @@ $parts = Parts::query()->where('qty', '>', 5)->orderBy('qty', 'desc')->limit(10)
 
 // Raw ORDER BY example
 $parts = Parts::query()->where('qty', '>', 5)
-    ->orderByRaw('FIELD(name, ?, ?)', ['Widget', 'Gadget'])
+    ->orderByRaw('FIELD(name, %s, %s)', ['Widget', 'Gadget'])
     ->limit(10)
     ->get();
 
@@ -646,6 +639,8 @@ $part->qty = 20;
 $part->save();
 ```
 
+You can also call `$part->update(['qty' => 20])` to fill and save an existing row. A builder call such as `Parts::where('product_id', 5)->update(['qty' => 20])` updates every matching row.
+
 ### Deleting a Record
 ```php
 $part = Parts::find(1);
@@ -678,7 +673,7 @@ echo $user->name; // now reflects whatever is in the database right now
 
 - `fresh($with = [])` never mutates the original model — it returns a brand-new instance (or `null` if the row no longer exists). Pass a relation name or array of names to eager-load them on the fresh instance.
 - `refresh()` mutates `$this` and returns it for chaining, clearing any previously eager-loaded relations (they may now be stale). Throws `MJ\WPORM\ModelNotFoundException` if the row no longer exists.
-- Both query strictly by primary key and bypass global scopes, and neither includes soft-deleted rows — if the row has since been soft-deleted, `fresh()` returns `null` and `refresh()` throws, matching Eloquent's own behavior.
+- Both use the stored primary key and include soft-deleted rows. For an unsaved model, `fresh()` returns `null` and `refresh()` returns the same instance.
 
 ### Cloning a Model: replicate()
 
@@ -1728,10 +1723,10 @@ The resulting `{relation}_count` is a plain integer attribute, not an eager-load
 Similar to `withCount()`, these methods compute a single aggregate value across a related column and attach it as a plain attribute — without loading the related records themselves. Each uses one grouped query per relation (SUM/AVG/MIN/MAX ... GROUP BY), never one query per row.
 
 ```php
-// Adds a `orders_sum_total` float attribute to every user
+// Adds a `orders_sum` float attribute to every user
 $users = User::withSum('orders', 'total')->get();
 foreach ($users as $user) {
-    echo $user->orders_sum_total;
+    echo $user->orders_sum;
 }
 
 // Average, minimum, and maximum
@@ -1931,8 +1926,8 @@ EventDispatcher::forget();                // all events
 | `Events\Created` | `created` | after INSERT |
 | `Events\Updating` | `updating` | before UPDATE |
 | `Events\Updated` | `updated` | after UPDATE |
-| `Events\Deleting` | `deleting` | before hard DELETE |
-| `Events\Deleted` | `deleted` | after hard DELETE |
+| `Events\Deleting` | `deleting` | before soft or permanent deletion |
+| `Events\Deleted` | `deleted` | after soft or permanent deletion |
 | `Events\SoftDeleting` | `softDeleting` | before soft delete |
 | `Events\SoftDeleted` | `softDeleted` | after soft delete |
 | `Events\Restoring` | `restoring` | before restore |
@@ -2293,7 +2288,7 @@ A few things to know:
 - `get()`, `first()`, `paginate()`/`simplePaginate()`, `count()`, `exists()`/`doesntExist()`, `pluck()`, and the aggregates (`sum()`, `avg()`/`average()`, `min()`, `max()`) all correctly operate on the **combined** result set when unions are present — not just the base query's rows.
 - Both sides of a union must select the same number of columns (a SQL requirement). With the closure form, the second branch defaults to the same model's `*` selection, so column counts line up automatically unless you call `select()` inside the closure.
 - Soft-delete scoping is applied independently to the outer query and to every union branch, just as if you had called `get()` on each one separately.
-- `union()`/`unionAll()` apply to read queries only; they have no effect on `update()`/`delete()`.
+- A bulk update or delete on a union throws `LogicException` before executing SQL.
 
 See [Methods.md](./Methods.md#combining-queries) for the full method signatures.
 
@@ -2471,8 +2466,7 @@ Example:
 
 ```php
 class Post extends \MJ\WPORM\Model {
-    protected static function boot() {
-        parent::boot();
+    protected static function booted() {
         static::addGlobalScope('published', function($query) {
             $query->where('status', 'published');
         });
@@ -2640,12 +2634,12 @@ WPORM supports two soft delete strategies:
   - `delete()` sets `deleted_at` to the current datetime.
   - `restore()` sets `deleted_at` to `null`.
   - Queries exclude rows where `deleted_at` is not null (unless `withTrashed()` or `onlyTrashed()` is used).
-  - Bulk `update()` and `delete()` on the query builder also exclude soft-deleted rows.
+  - Bulk `delete()` marks matching rows as deleted. Call `restore()` on a filtered builder to restore those rows.
 - **Boolean mode:**
   - `delete()` sets `deleted` to `1` (true).
   - `restore()` sets `deleted` to `0` (false).
   - Queries exclude rows where `deleted` is true (unless `withTrashed()` or `onlyTrashed()` is used).
-  - Bulk `update()` and `delete()` on the query builder also exclude soft-deleted rows.
+  - Bulk `delete()` marks matching rows as deleted. Call `restore()` on a filtered builder to restore those rows.
 
 #### Example Usage
 ```php
@@ -2680,7 +2674,7 @@ class AuditLog extends Model {
 
     public function prunable() {
         // Prune records older than 90 days
-        return static::query()->where('created_at', '<', now()->subDays(90));
+        return static::query()->where('created_at', '<', current_datetime()->modify('-90 days'));
     }
 }
 
@@ -2700,7 +2694,7 @@ class AuditLog extends Model {
     use MassPrunable;
 
     public function prunable() {
-        return static::query()->where('created_at', '<', now()->subDays(90));
+        return static::query()->where('created_at', '<', current_datetime()->modify('-90 days'));
     }
 }
 

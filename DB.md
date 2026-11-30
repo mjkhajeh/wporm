@@ -79,7 +79,7 @@ $topSpenders = DB::table($sub, 'totals')
 
 ## Notes
 - `DB::table($table)` (plain string) returns a `QueryBuilder` for the named table. `DB::table($queryOrClosure, $alias)` returns a `QueryBuilder` whose FROM clause is the compiled subquery aliased as `$alias`.
-- All standard query builder methods work on both forms: `where`, `whereIn`, `whereSub`, `whereInSub`, `selectSub`, `update`, `upsert`, `get`, `delete`, `count`, `paginate`, `orderBy`, `limit`, etc.
+- Derived tables support reads, filtering, aggregates, and pagination. Writes require a physical table.
 - The underlying anonymous model includes `timestamps`, `softDeletes`, `fillable`, `createdAtColumn`, and `updatedAtColumn` properties (all disabled/empty by default) so features that read them work without errors. Timestamps and soft deletes are off unless you use a real model.
 - No model events, attribute casting, or relationships are available when using `DB::table()`.
 - Table names passed as strings are prefixed with `$wpdb->prefix` unless they already start with it. Provide a bare table name (e.g. `'posts'`) or a fully-qualified prefixed name (e.g. `$wpdb->prefix . 'posts'`) — either form works and will not be double-prefixed.

@@ -8,7 +8,7 @@ class QueryBuilder {
     protected $table;
     protected $model;
     protected $wpdb;
-    protected $selects = ['*'];
+    protected $selects = [];
     protected $wheres = [];
     protected $bindings = [];
     protected $orders = [];
@@ -23,6 +23,9 @@ class QueryBuilder {
     protected $withAggregate = [];
     protected $casts = [];
     protected $lock = null;
+
+    /** Active WPORM transaction depth per wpdb connection. */
+    private static $transactionLevels = [];
 
     /**
      * Additional pivot table columns to select on belongsToMany relationships.
@@ -47,25 +50,6 @@ class QueryBuilder {
 
     protected $applyGlobalScopes = true;
     protected $relationContext = [];
-
-    /**
-     * Cached quoted SELECT columns, keyed by the raw selects array.
-     * Avoids re-quoting identifiers on every buildSelectQuery() call
-     * (e.g. when pluck() / count() / aggregate() all invoke it on
-     * the same builder instance).
-     *
-     * @var array{selects: array, quoted: array}|null
-     */
-    protected $quotedSelectsCache = null;
-
-    /**
-     * Cache of relation context arrays keyed by "ModelClass::relation".
-     * The context (type, keys, related class) is static metadata determined
-     * by the model class and relation name — it does not change between queries.
-     *
-     * @var array<string, array>
-     */
-    protected static $relationContextCache = [];
 
     /**
      * Cache of scope instances keyed by class name.
@@ -98,13 +82,6 @@ class QueryBuilder {
      * plain table name.  Shape: ['sql' => string, 'alias' => string, 'bindings' => array]
      */
     protected $fromSub = null;
-
-    /**
-     * Subquery bindings that appear in the SELECT list (from selectSub() calls),
-     * stored separately so getSelectBindings() can include them in the correct
-     * position before the WHERE bindings.
-     */
-    protected $selectSubBindings = [];
 
     /**
      * If true, SQL and bindings will be logged before execution.
@@ -140,7 +117,11 @@ class QueryBuilder {
     }
 
     public function setRelationContext($type, array $metadata = []) {
-        $this->relationContext = array_merge(['type' => $type], $metadata);
+        $this->relationContext = array_merge($metadata, [
+            'type' => $type,
+            'baseWhereCount' => count($this->wheres),
+            'baseBindingCount' => count($this->bindings),
+        ]);
         return $this;
     }
 
@@ -171,10 +152,7 @@ class QueryBuilder {
         $this->table = $model->getTable();
         $this->casts = $model->getCasts();
         $this->applyGlobalScopes = $applyGlobalScopes;
-        // Apply global scopes if enabled
-        if ($this->applyGlobalScopes && method_exists($model, 'applyGlobalScopes')) {
-            $model::applyGlobalScopes($this);
-        }
+
     }
 
     // Helper to quote identifiers (table/column names) with backticks
@@ -259,7 +237,8 @@ class QueryBuilder {
         }
 
         // Plain string without alias → simple table change (original behaviour)
-        $this->table = $table;
+        $prefix = $this->wpdb->prefix;
+        $this->table = strpos($table, '.') === false && strpos($table, $prefix) !== 0 ? $prefix . $table : $table;
         // Clear any previously set derived-table so the builder reverts to
         // the plain FROM clause with the new table name.
         $this->fromSub = null;
@@ -285,13 +264,13 @@ class QueryBuilder {
      */
     public function createSub($query): array {
         if ($query instanceof \Closure) {
-            $sub = new self($this->model, false);
+            $sub = DB::table($this->table);
             $query($sub);
             $query = $sub;
         }
 
         if ($query instanceof self) {
-            return [$query->buildSelectQuery(), $query->getBindings()];
+            return $query->compileSelect();
         }
 
         if (is_string($query)) {
@@ -449,66 +428,49 @@ class QueryBuilder {
     }
 
     public function where($column, $operator = null, $value = null) {
-        // Support associative array: ['col' => 'val', ...]
-        if (is_array($column)) {
-            $isAssoc = array_keys($column) !== range(0, count($column) - 1);
-            if ($isAssoc) {
-                foreach ($column as $key => $val) {
-                    $this->where($key, '=', $val);
-                }
+        if ($column instanceof \Closure || is_array($column)) {
+            $nested = new self($this->model, false);
+            if ($column instanceof \Closure) {
+                $column($nested);
             } else {
-                // Array of arrays: [['col', 'op', 'val']] or [['col', 'val']]
-                foreach ($column as $cond) {
-                    if (is_array($cond)) {
-                        if (count($cond) === 3) {
-                            $this->where($cond[0], $cond[1], $cond[2]);
-                        } elseif (count($cond) === 2) {
-                            $this->where($cond[0], '=', $cond[1]);
-                        }
+                foreach ($column as $key => $condition) {
+                    if (is_int($key) && is_array($condition)) {
+                        $nested->where(...array_values($condition));
+                    } else {
+                        $nested->where($key, '=', $condition);
                     }
                 }
             }
+            if ($nested->wheres) {
+                $this->whereRaw('(' . $nested->buildWhereClause() . ')', $nested->bindings);
+            }
             return $this;
         }
-        // Eloquent-style scalar subquery: where('column', function ($query) {})
-        if (is_string($column) && $operator instanceof \Closure && $value === null) {
+        if ($operator instanceof \Closure) {
             return $this->whereSub($column, '=', $operator);
         }
-        if ($column instanceof \Closure) {
-            // Nested group: build SQL preserving explicit OR prefixes
-            $nested = new self($this->model, false);
-            $column($nested);
-            $group = $nested->wheres;
-            $bindings = $nested->bindings;
-            if (!empty($group)) {
-                $groupSql = '';
-                foreach ($group as $i => $g) {
-                    if ($i === 0) {
-                        // If the first element begins with an OR, strip it
-                        $groupSql .= preg_replace('/^\s*OR\s+/i', '', $g);
-                    } else {
-                        if (preg_match('/^\s*OR\s+/i', $g)) {
-                            // Preserve OR by appending as-is (with a space)
-                            $groupSql .= ' ' . preg_replace('/^\s*/', '', $g);
-                        } else {
-                            $groupSql .= ' AND ' . $g;
-                        }
-                    }
-                }
-                $this->wheres[] = '(' . $groupSql . ')';
-                $this->bindings = array_merge($this->bindings, $bindings);
-            }
-            return $this;
+        if ($value instanceof \Closure) {
+            return $this->whereSub($column, $operator, $value);
         }
-        if (func_num_args() === 2) {
+        if (func_num_args() <= 2) {
             $value = $operator;
             $operator = '=';
         }
         Helpers::validateOperator($operator);
-        // Cast DateTime for casted columns (handle nulls too)
+        if ($value === null) {
+            $comparison = strtoupper(trim($operator));
+            if (in_array($comparison, ['=', 'IS', '<=>'], true)) {
+                return $this->whereNull($column);
+            }
+            if (in_array($comparison, ['!=', '<>', 'IS NOT'], true)) {
+                return $this->whereNotNull($column);
+            }
+            throw new \InvalidArgumentException('Invalid comparison operator for NULL.');
+        }
+        // Cast DateTime for casted columns
         if (isset($this->casts[$column])) {
             $cast = $this->casts[$column];
-            if (($cast === 'datetime' || $cast === 'timestamp') && $value instanceof \DateTime) {
+            if (($cast === 'datetime' || $cast === 'timestamp') && $value instanceof \DateTimeInterface) {
                 if ($cast === 'datetime') {
                     $value = $value->format('Y-m-d H:i:s');
                 } else {
@@ -520,45 +482,20 @@ class QueryBuilder {
             }
         }
         // Always convert DateTime to string for SQL
-        if ($value instanceof \DateTime) {
+        if ($value instanceof \DateTimeInterface) {
             $value = $value->format('Y-m-d H:i:s');
         }
         $this->wheres[] = Helpers::quoteIdentifier($column) . " $operator %s";
-        $this->bindings[] = $value;
+        $this->bindings[] = is_bool($value) ? (int) $value : $value;
         return $this;
     }
 
     public function orWhere($column, $operator = null, $value = null) {
-        if ($column instanceof \Closure) {
-            $nested = new self($this->model, false);
-            $column($nested);
-            $group = $nested->wheres;
-            $bindings = $nested->bindings;
-            if (!empty($group)) {
-                $groupSql = '';
-                foreach ($group as $i => $g) {
-                    if ($i === 0) {
-                        $groupSql .= preg_replace('/^\s*OR\s+/i', '', $g);
-                    } else {
-                        if (preg_match('/^\s*OR\s+/i', $g)) {
-                            $groupSql .= ' ' . preg_replace('/^\s*/', '', $g);
-                        } else {
-                            $groupSql .= ' AND ' . $g;
-                        }
-                    }
-                }
-                $this->wheres[] = 'OR (' . $groupSql . ')';
-                $this->bindings = array_merge($this->bindings, $bindings);
-            }
-            return $this;
+        $before = count($this->wheres);
+        $this->where(...func_get_args());
+        if (count($this->wheres) > $before) {
+            $this->wheres[$before] = 'OR ' . $this->wheres[$before];
         }
-        if (func_num_args() === 2) {
-            $value = $operator;
-            $operator = '=';
-        }
-        Helpers::validateOperator($operator);
-        $this->wheres[] = 'OR ' . Helpers::quoteIdentifier($column) . " $operator %s";
-        $this->bindings[] = $value;
         return $this;
     }
 
@@ -597,21 +534,29 @@ class QueryBuilder {
     }
 
     public function whereIn($column, array $values) {
-        if (is_array($column)) {
-            return $this->whereCompositeIn($column, $values);
-        }
-        if (empty($values)) {
-            // Always false
-            $this->wheres[] = '0=1';
-            return $this;
-        }
+        return $this->addIn($column, $values, false, false);
+    }
 
-        $placeholders = implode(', ', array_fill(0, count($values), '%s'));
-        $this->wheres[] = Helpers::quoteIdentifier($column) . " IN ($placeholders)";
-        foreach ($values as $v) {
-            $this->bindings[] = $v;
+    private function addIn($column, array $values, bool $not, bool $or) {
+        if (is_array($column)) {
+            $method = $not ? 'whereCompositeNotIn' : 'whereCompositeIn';
+            return $this->$method($column, $values, $or ? 'OR' : 'AND');
         }
-        return $this;
+        $prefix = $or ? 'OR ' : '';
+        if (!$values) {
+            return $this->whereRaw($prefix . ($not ? '1=1' : '0=1'));
+        }
+        $placeholders = [];
+        $bindings = [];
+        foreach ($values as $value) {
+            $placeholders[] = $value === null ? 'NULL' : '%s';
+            if ($value !== null) {
+                $bindings[] = is_bool($value) ? (int) $value : $value;
+            }
+        }
+        $operator = $not ? ' NOT IN ' : ' IN ';
+        $sql = $prefix . Helpers::quoteIdentifier($column) . $operator . '(' . implode(', ', $placeholders) . ')';
+        return $this->whereRaw($sql, $bindings);
     }
 
     /**
@@ -645,50 +590,15 @@ class QueryBuilder {
     }
 
     public function whereNotIn($column, array $values) {
-        if (is_array($column)) {
-            return $this->whereCompositeNotIn($column, $values);
-        }
-        if (empty($values)) {
-            // Always true
-            return $this;
-        }
-        $placeholders = implode(', ', array_fill(0, count($values), '%s'));
-        $this->wheres[] = Helpers::quoteIdentifier($column) . " NOT IN ($placeholders)";
-        foreach ($values as $v) {
-            $this->bindings[] = $v;
-        }
-        return $this;
+        return $this->addIn($column, $values, true, false);
     }
 
     public function orWhereIn($column, array $values) {
-        if (is_array($column)) {
-            return $this->whereCompositeIn($column, $values, 'OR');
-        }
-        if (empty($values)) {
-            $this->wheres[] = 'OR 0=1';
-            return $this;
-        }
-        $placeholders = implode(', ', array_fill(0, count($values), '%s'));
-        $this->wheres[] = "OR " . Helpers::quoteIdentifier($column) . " IN ($placeholders)";
-        foreach ($values as $v) {
-            $this->bindings[] = $v;
-        }
-        return $this;
+        return $this->addIn($column, $values, false, true);
     }
 
     public function orWhereNotIn($column, array $values) {
-        if (is_array($column)) {
-            return $this->whereCompositeNotIn($column, $values, 'OR');
-        }
-        if (empty($values)) {
-            return $this;
-        }
-        $placeholders = implode(', ', array_fill(0, count($values), '%s'));
-        $this->wheres[] = "OR " . Helpers::quoteIdentifier($column) . " NOT IN ($placeholders)";
-        foreach ($values as $v) {
-            $this->bindings[] = $v;
-        }
-        return $this;
+        return $this->addIn($column, $values, true, true);
     }
 
     /**
@@ -700,7 +610,7 @@ class QueryBuilder {
      */
     public function whereCompositeNotIn(array $columns, array $tuples, $boolean = 'AND') {
         if (empty($columns) || empty($tuples)) {
-            return $this;
+            return $this->whereRaw(strtoupper($boolean) === 'OR' ? 'OR 1=1' : '1=1');
         }
 
         $groups = [];
@@ -746,189 +656,57 @@ class QueryBuilder {
     }
 
     public function whereNot($column, $operator = null, $value = null) {
-        if (func_num_args() === 2) {
-            $value = $operator;
-            $operator = '=';
-        }
-        Helpers::validateOperator($operator);
-        // Use '!=' instead of 'NOT =' for equality
-        if ($operator === '=') {
-            $this->wheres[] = Helpers::quoteIdentifier($column) . " != %s";
-        } else {
-            $this->wheres[] = Helpers::quoteIdentifier($column) . " NOT $operator %s";
-        }
-        $this->bindings[] = $value;
-        return $this;
+        return $this->negatedWhere(func_get_args(), '');
     }
 
     public function orWhereNot($column, $operator = null, $value = null) {
-        if (func_num_args() === 2) {
-            $value = $operator;
-            $operator = '=';
+        return $this->negatedWhere(func_get_args(), 'OR ');
+    }
+
+    private function negatedWhere(array $arguments, string $prefix) {
+        $nested = new self($this->model, false);
+        $nested->where(...$arguments);
+        if ($nested->wheres) {
+            $this->whereRaw($prefix . 'NOT (' . $nested->buildWhereClause() . ')', $nested->bindings);
         }
-        Helpers::validateOperator($operator);
-        // Use '!=' instead of 'NOT =' for equality
-        if ($operator === '=') {
-            $this->wheres[] = "OR " . Helpers::quoteIdentifier($column) . " != %s";
-        } else {
-            $this->wheres[] = "OR " . Helpers::quoteIdentifier($column) . " NOT $operator %s";
-        }
-        $this->bindings[] = $value;
         return $this;
     }
 
     public function whereAny(array $conditions) {
-        $orGroup = [];
-        $bindings = [];
-        foreach ($conditions as $cond) {
-            if (is_array($cond)) {
-                if (count($cond) === 3) {
-                    Helpers::validateOperator($cond[1]);
-                    $orGroup[] = Helpers::quoteIdentifier($cond[0]) . " $cond[1] %s";
-                    $bindings[] = $cond[2];
-                } elseif (count($cond) === 2) {
-                    $orGroup[] = Helpers::quoteIdentifier($cond[0]) . " = %s";
-                    $bindings[] = $cond[1];
-                }
-            } elseif (is_string($cond)) {
-                $orGroup[] = $cond;
-            }
-        }
-        if ($orGroup) {
-            $this->wheres[] = '(' . implode(' OR ', $orGroup) . ')';
-            foreach ($bindings as $b) {
-                $this->bindings[] = $b;
-            }
-        }
-        return $this;
+        return $this->conditionGroup($conditions, 'OR', '');
     }
 
     public function orWhereAny(array $conditions) {
-        $orGroup = [];
-        $bindings = [];
-        foreach ($conditions as $cond) {
-            if (is_array($cond)) {
-                if (count($cond) === 3) {
-                    Helpers::validateOperator($cond[1]);
-                    $orGroup[] = Helpers::quoteIdentifier($cond[0]) . " $cond[1] %s";
-                    $bindings[] = $cond[2];
-                } elseif (count($cond) === 2) {
-                    $orGroup[] = Helpers::quoteIdentifier($cond[0]) . " = %s";
-                    $bindings[] = $cond[1];
-                }
-            } elseif (is_string($cond)) {
-                $orGroup[] = $cond;
-            }
-        }
-        if ($orGroup) {
-            $this->wheres[] = 'OR (' . implode(' OR ', $orGroup) . ')';
-            foreach ($bindings as $b) {
-                $this->bindings[] = $b;
-            }
-        }
-        return $this;
+        return $this->conditionGroup($conditions, 'OR', 'OR ');
     }
 
     public function whereAll(array $conditions) {
-        $andGroup = [];
-        $bindings = [];
-        foreach ($conditions as $cond) {
-            if (is_array($cond)) {
-                if (count($cond) === 3) {
-                    Helpers::validateOperator($cond[1]);
-                    $andGroup[] = Helpers::quoteIdentifier($cond[0]) . " $cond[1] %s";
-                    $bindings[] = $cond[2];
-                } elseif (count($cond) === 2) {
-                    $andGroup[] = Helpers::quoteIdentifier($cond[0]) . " = %s";
-                    $bindings[] = $cond[1];
-                }
-            } elseif (is_string($cond)) {
-                $andGroup[] = $cond;
-            }
-        }
-        if ($andGroup) {
-            $this->wheres[] = '(' . implode(' AND ', $andGroup) . ')';
-            foreach ($bindings as $b) {
-                $this->bindings[] = $b;
-            }
-        }
-        return $this;
+        return $this->conditionGroup($conditions, 'AND', '');
     }
 
     public function orWhereAll(array $conditions) {
-        $andGroup = [];
-        $bindings = [];
-        foreach ($conditions as $cond) {
-            if (is_array($cond)) {
-                if (count($cond) === 3) {
-                    Helpers::validateOperator($cond[1]);
-                    $andGroup[] = Helpers::quoteIdentifier($cond[0]) . " $cond[1] %s";
-                    $bindings[] = $cond[2];
-                } elseif (count($cond) === 2) {
-                    $andGroup[] = Helpers::quoteIdentifier($cond[0]) . " = %s";
-                    $bindings[] = $cond[1];
-                }
-            } elseif (is_string($cond)) {
-                $andGroup[] = $cond;
-            }
-        }
-        if ($andGroup) {
-            $this->wheres[] = 'OR (' . implode(' AND ', $andGroup) . ')';
-            foreach ($bindings as $b) {
-                $this->bindings[] = $b;
-            }
-        }
-        return $this;
+        return $this->conditionGroup($conditions, 'AND', 'OR ');
     }
 
     public function whereNone(array $conditions) {
-        $notGroup = [];
-        $bindings = [];
-        foreach ($conditions as $cond) {
-            if (is_array($cond)) {
-                if (count($cond) === 3) {
-                    Helpers::validateOperator($cond[1]);
-                    $notGroup[] = Helpers::quoteIdentifier($cond[0]) . " $cond[1] %s";
-                    $bindings[] = $cond[2];
-                } elseif (count($cond) === 2) {
-                    $notGroup[] = Helpers::quoteIdentifier($cond[0]) . " = %s";
-                    $bindings[] = $cond[1];
-                }
-            } elseif (is_string($cond)) {
-                $notGroup[] = $cond;
-            }
-        }
-        if ($notGroup) {
-            $this->wheres[] = 'NOT (' . implode(' OR ', $notGroup) . ')';
-            foreach ($bindings as $b) {
-                $this->bindings[] = $b;
-            }
-        }
-        return $this;
+        return $this->conditionGroup($conditions, 'OR', 'NOT ');
     }
 
     public function orWhereNone(array $conditions) {
-        $notGroup = [];
-        $bindings = [];
-        foreach ($conditions as $cond) {
-            if (is_array($cond)) {
-                if (count($cond) === 3) {
-                    Helpers::validateOperator($cond[1]);
-                    $notGroup[] = Helpers::quoteIdentifier($cond[0]) . " $cond[1] %s";
-                    $bindings[] = $cond[2];
-                } elseif (count($cond) === 2) {
-                    $notGroup[] = Helpers::quoteIdentifier($cond[0]) . " = %s";
-                    $bindings[] = $cond[1];
-                }
-            } elseif (is_string($cond)) {
-                $notGroup[] = $cond;
+        return $this->conditionGroup($conditions, 'OR', 'OR NOT ');
+    }
+
+    private function conditionGroup(array $conditions, string $boolean, string $prefix) {
+        $group = new self($this->model, false);
+        foreach ($conditions as $condition) {
+            if (is_array($condition) && in_array(count($condition), [2, 3], true)) {
+                $group->where(...array_values($condition));
+            } elseif (is_string($condition)) {
+                $group->whereRaw($condition);
             }
         }
-        if ($notGroup) {
-            $this->wheres[] = 'OR NOT (' . implode(' OR ', $notGroup) . ')';
-            foreach ($bindings as $b) {
-                $this->bindings[] = $b;
-            }
+        if ($group->wheres) {
+            $this->whereRaw($prefix . '(' . implode(" $boolean ", $group->wheres) . ')', $group->bindings);
         }
         return $this;
     }
@@ -1056,11 +834,11 @@ class QueryBuilder {
 
     // WHERE PAST/FUTURE/TODAY
     public function wherePast($column) {
-        $this->wheres[] = Helpers::quoteIdentifier($column) . " < CURDATE()";
+        $this->wheres[] = Helpers::quoteIdentifier($column) . " < NOW()";
         return $this;
     }
     public function whereFuture($column) {
-        $this->wheres[] = Helpers::quoteIdentifier($column) . " > CURDATE()";
+        $this->wheres[] = Helpers::quoteIdentifier($column) . " > NOW()";
         return $this;
     }
     public function whereToday($column) {
@@ -1098,7 +876,7 @@ class QueryBuilder {
             return $this;
         }
         Helpers::validateOperator($operator);
-    $this->wheres[] = Helpers::quoteIdentifier($first) . " $operator " . Helpers::quoteIdentifier($second);
+        $this->wheres[] = Helpers::quoteIdentifier($first) . " $operator " . Helpers::quoteIdentifier($second);
         return $this;
     }
     public function orWhereColumn($first, $operator, $second = null) {
@@ -1122,7 +900,7 @@ class QueryBuilder {
             return $this;
         }
         Helpers::validateOperator($operator);
-    $this->wheres[] = "OR " . Helpers::quoteIdentifier($first) . " $operator " . Helpers::quoteIdentifier($second);
+        $this->wheres[] = "OR " . Helpers::quoteIdentifier($first) . " $operator " . Helpers::quoteIdentifier($second);
         return $this;
     }
 
@@ -1140,7 +918,7 @@ class QueryBuilder {
     /**
      * Add a raw ORDER BY clause. Bindings (if any) will be appended to the query bindings
      * and the raw SQL will be used as-is in the ORDER BY clause.
-     * Usage: ->orderByRaw('FIELD(status, ?, ?)', ['active','pending'])
+     * Usage: ->orderByRaw('FIELD(status, %s, %s)', ['active','pending'])
      */
     public function orderByRaw($sql, array $bindings = []) {
         $this->orders[] = ['raw' => $sql, 'bindings' => $bindings];
@@ -1205,12 +983,14 @@ class QueryBuilder {
     }
 
     public function limit($limit) {
-        $this->limit = abs((int)$limit);
+        if ((int) $limit >= 0) {
+            $this->limit = (int) $limit;
+        }
         return $this;
     }
 
     public function offset($offset) {
-        $this->offset = abs((int)$offset);
+        $this->offset = max(0, (int) $offset);
         return $this;
     }
 
@@ -1288,7 +1068,7 @@ class QueryBuilder {
         }
         foreach ($relations as $key => $value) {
             if (is_int($key)) {
-                $this->with[] = $value;
+                $this->with += [$value => null];
             } else {
                 $this->with[$key] = $value;
             }
@@ -1311,13 +1091,11 @@ class QueryBuilder {
      * @return $this
      */
     public function without($relations) {
-        foreach ((array) $relations as $name) {
-            // String-keyed form: ->with(['posts' => constraint])
-            unset($this->with[$name]);
-            // Numeric form: ->with('posts') / ->with(['posts', ...])
-            $key = array_search($name, $this->with, true);
-            if ($key !== false && is_int($key)) {
-                unset($this->with[$key]);
+        foreach (is_array($relations) ? $relations : func_get_args() as $name) {
+            foreach (array_keys($this->with) as $loaded) {
+                if ($loaded === $name || strpos($loaded, $name . '.') === 0) {
+                    unset($this->with[$loaded]);
+                }
             }
         }
         return $this;
@@ -1467,11 +1245,11 @@ class QueryBuilder {
             if (is_int($key)) {
                 // No constraint — $value is the relation name (optionally "rel as alias").
                 [$relation, $alias] = $this->parseWithCountName($value);
-                $this->withCount[$relation] = ['alias' => $alias, 'constraint' => null];
+                $this->withCount[$alias] = ['relation' => $relation, 'constraint' => null];
             } else {
                 // $key is the relation name (optionally "rel as alias"), $value is the constraint.
                 [$relation, $alias] = $this->parseWithCountName($key);
-                $this->withCount[$relation] = ['alias' => $alias, 'constraint' => $value];
+                $this->withCount[$alias] = ['relation' => $relation, 'constraint' => $value];
             }
         }
         return $this;
@@ -1547,18 +1325,18 @@ class QueryBuilder {
         foreach ($relations as $key => $value) {
             if (is_int($key)) {
                 [$relation, $alias] = $this->parseWithAggregateName($value, $function);
-                $this->withAggregate[$relation] = [
+                $this->withAggregate[$alias] = [
                     'column'     => $column,
                     'function'   => $function,
-                    'alias'      => $alias,
+                    'relation'   => $relation,
                     'constraint' => null,
                 ];
             } else {
                 [$relation, $alias] = $this->parseWithAggregateName($key, $function);
-                $this->withAggregate[$relation] = [
+                $this->withAggregate[$alias] = [
                     'column'     => $column,
                     'function'   => $function,
-                    'alias'      => $alias,
+                    'relation'   => $relation,
                     'constraint' => $value,
                 ];
             }
@@ -1576,108 +1354,133 @@ class QueryBuilder {
      */
     public $onlyTrashed = false;
 
-    /**
-     * Tracks whether the automatic soft-delete constraint has already been applied.
-     */
-    protected $softDeleteScopeApplied = false;
-
-    /**
-     * Apply the model's soft-delete constraint once for read/count queries.
-     */
-    protected function applySoftDeleteScope() {
-        if ($this->softDeleteScopeApplied) {
-            return;
+    /** Apply model scopes to a snapshot shared by SQL and binding compilation. */
+    private function scopedQuery(): self {
+        $query = clone $this;
+        if ($query->applyGlobalScopes && $query->model instanceof Model) {
+            $query->model::applyGlobalScopes($query);
         }
-
-        if (!$this->model->getSoftDeletes()) {
-            $this->softDeleteScopeApplied = true;
-            return;
-        }
-
-        $deletedAt = $this->model->getDeletedAtColumn();
-        $softDeleteType = $this->model->getSoftDeleteType();
-
-        if ($softDeleteType === 'boolean') {
-            if ($this->onlyTrashed) {
-                $this->where($deletedAt, 1);
-            } elseif (!$this->withTrashed) {
-                $this->where($deletedAt, 0);
-            }
-        } else {
-            if ($this->onlyTrashed) {
-                $this->whereNotNull($deletedAt);
-            } elseif (!$this->withTrashed) {
-                $this->whereNull($deletedAt);
+        if ($query->model->getSoftDeletes() && ($query->onlyTrashed || !$query->withTrashed)) {
+            $query->groupWhereSlice(0);
+            $column = $query->table . '.' . $query->model->getDeletedAtColumn();
+            if ($query->model->getSoftDeleteType() === 'boolean') {
+                $query->where($column, $query->onlyTrashed ? 1 : 0);
+            } elseif ($query->onlyTrashed) {
+                $query->whereNotNull($column);
+            } else {
+                $query->whereNull($column);
             }
         }
-
-        $this->softDeleteScopeApplied = true;
+        foreach ($query->unions as $i => $union) {
+            $query->unions[$i]['query'] = $union['query']->scopedQuery();
+        }
+        return $query;
     }
 
-    /**
-     * Restore soft-deleted records matching the query.
-     * Supports both timestamp and boolean-flag soft deletes via SoftDeletes trait.
-     */
-    public function restore() {
-        // Support both timestamp and boolean-flag soft deletes
-        if ($this->model->getSoftDeletes()) {
-            $deletedAt = $this->model->getDeletedAtColumn();
-            // If using boolean flag (e.g., deleted = 1/0)
-            if ($this->model->getSoftDeleteType() === 'boolean') {
-                return $this->update([$deletedAt => 0]);
+    /** Keep disjunctions together when a scope adds another condition. */
+    private function groupWhereSlice(int $offset): void {
+        $slice = array_slice($this->wheres, $offset);
+        foreach ($slice as $where) {
+            if (stripos(ltrim($where), 'OR ') === 0) {
+                $prefix = $offset && stripos(ltrim($slice[0]), 'OR ') === 0 ? 'OR ' : '';
+                array_splice($this->wheres, $offset, count($slice), [$prefix . '(' . $this->compileConditions($slice) . ')']);
+                break;
             }
-            // Default: timestamp (e.g., deleted_at)
-            return $this->update([$deletedAt => null]);
         }
-        return false;
+    }
+
+    private function compileSelect(): array {
+        $query = $this->scopedQuery();
+        return [$query->buildSelectQuery(), $query->compiledBindings()];
+    }
+
+    /** Restore the trashed rows matching the query. */
+    public function restore() {
+        if (!$this->model->getSoftDeletes()) {
+            return false;
+        }
+        $query = clone $this;
+        $query->onlyTrashed = true;
+        $value = $this->model->getSoftDeleteType() === 'boolean' ? 0 : null;
+        return $query->update([$this->model->getDeletedAtColumn() => $value]);
+    }
+
+    private function forHydration(): self {
+        $query = $this->scopedQuery();
+        if (!$query->selects) {
+            $query->selects = ['*'];
+        }
+        foreach ($query->pivotFields() as $column) {
+            $query->selects[] = $query->relationContext['pivotTable'] . '.' . $column . ' as _pivot_' . $column;
+        }
+        return $query;
+    }
+
+    private function pivotFields(): array {
+        if (($this->relationContext['type'] ?? null) !== 'belongsToMany'
+            || (!$this->withPivot && !$this->pivotTimestamps && !$this->pivotClass)) {
+            return [];
+        }
+        $keys = [$this->relationContext['foreignPivotKey'], $this->relationContext['relatedPivotKey']];
+        $timestamps = $this->pivotTimestamps ? ['created_at', 'updated_at'] : [];
+        return array_unique(array_merge($keys, $this->withPivot, $timestamps));
+    }
+
+    private function hydrateRow(array $row, array $pivotFields) {
+        if (!$this->model instanceof Model) {
+            return (object) $row;
+        }
+        $pivot = [];
+        foreach ($pivotFields as $column) {
+            $alias = '_pivot_' . $column;
+            $pivot[$column] = $row[$alias];
+            unset($row[$alias]);
+        }
+        $instance = $this->model->newFromBuilder($row);
+        if ($pivotFields) {
+            $class = $this->pivotClass ?? Pivot::class;
+            $instance->setEagerLoaded('pivot', new $class(null, $pivot, $instance));
+        }
+        $instance->fireModelEvent('retrieved');
+        return $instance;
     }
 
     public function get() {
-        $this->applySoftDeleteScope();
+        return $this->forHydration()->fetchModels();
+    }
+
+    private function fetchModels() {
         $sql = $this->buildSelectQuery();
-        $bindings = $this->getBindings();
-        if (!empty($bindings)) {
-            $sql = $this->wpdb->prepare($sql, ...$bindings);
-        }
-        // If bindings are empty, do not call prepare
+        $bindings = $this->compiledBindings();
         $results = $this->executeWithLogging(
-            fn() => $this->wpdb->get_results($sql, ARRAY_A),
+            fn() => $this->wpdb->get_results($this->prepareSql($sql, $bindings), ARRAY_A),
             $sql,
             $bindings
         );
         if (!$results) return new \MJ\WPORM\Collection([], get_class($this->model));
         $modelClass = get_class($this->model);
-        if (!$this->model instanceof Model) {
-            // Raw table query (DB::table()): hydrate as plain stdClass rows
-            $models = array_map(fn($row) => (object) $row, $results);
-        } else {
-            $models = array_map(function ($row) use ($modelClass) {
-                $instance = (new $modelClass)->newFromBuilder($row);
-                $instance->fireModelEvent('retrieved');
-                return $instance;
-            }, $results);
-        }
-        // Eager load relations if requested
-        if (!empty($this->with) && !empty($models)) {
-            foreach ($this->with as $relation => $constraint) {
-                if (is_int($relation)) {
-                    $relation = $constraint;
-                    $constraint = null;
-                }
-                $this->eagerLoadRelation($models, $relation, $constraint);
+        $pivotFields = $this->pivotFields();
+        $models = array_map(fn($row) => $this->hydrateRow($row, $pivotFields), $results);
+        $relations = [];
+        $nested = [];
+        foreach ($this->with as $path => $constraint) {
+            $parts = explode('.', $path, 2);
+            $name = $parts[0];
+            if (isset($parts[1])) {
+                $nested[$name][$parts[1]] = $constraint;
+                $relations += [$name => null];
+            } else {
+                $relations[$name] = $constraint;
             }
         }
-        // Load relationship counts if requested (withCount())
-        if (!empty($this->withCount) && !empty($models)) {
-            foreach ($this->withCount as $relation => $spec) {
-                $this->loadRelationCount($models, $relation, $spec['alias'], $spec['constraint']);
-            }
+        foreach ($relations as $name => $constraint) {
+            $this->eagerLoadRelation($models, $name, $constraint, $nested[$name] ?? []);
         }
-        // Load aggregate sub-selects (withSum/withAvg/withMin/withMax)
-        if (!empty($this->withAggregate) && !empty($models)) {
-            foreach ($this->withAggregate as $relation => $spec) {
-                $this->loadRelationAggregate($models, $relation, $spec['column'], $spec['function'], $spec['alias'], $spec['constraint']);
-            }
+        foreach ($this->withCount as $alias => $spec) {
+            $this->loadRelationAggregate($models, $spec['relation'], '*', 'count', $alias, $spec['constraint']);
+        }
+        foreach ($this->withAggregate as $alias => $spec) {
+            $this->loadRelationAggregate($models, $spec['relation'], $spec['column'], $spec['function'], $alias, $spec['constraint']);
         }
         return new \MJ\WPORM\Collection($models, $modelClass);
     }
@@ -1700,33 +1503,15 @@ class QueryBuilder {
      * @return \Generator<int, Model|object>
      */
     protected function cursorGenerator(): \Generator {
-        $query = clone $this;
-        $query->applySoftDeleteScope();
+        $query = $this->forHydration();
         $sql = $query->buildSelectQuery();
-        $bindings = $query->getBindings();
-        if (!empty($bindings)) {
-            $sql = $query->wpdb->prepare($sql, ...$bindings);
-        }
-        $results = $query->executeWithLogging(
-            fn() => $query->wpdb->get_results($sql, ARRAY_A),
-            $sql,
-            $bindings
+        $bindings = $query->compiledBindings();
+        $rows = $query->executeWithLogging(
+            fn() => $query->wpdb->get_results($query->prepareSql($sql, $bindings), ARRAY_A), $sql, $bindings
         );
-        if (!$results) {
-            return;
-        }
-        if (!$this->model instanceof Model) {
-            // Raw table query (DB::table()): yield plain stdClass rows
-            foreach ($results as $row) {
-                yield (object) $row;
-            }
-            return;
-        }
-        $modelClass = get_class($query->model);
-        foreach ($results as $row) {
-            $instance = (new $modelClass)->newFromBuilder($row);
-            $instance->fireModelEvent('retrieved');
-            yield $instance;
+        $fields = $query->pivotFields();
+        foreach ($rows ?: [] as $row) {
+            yield $query->hydrateRow($row, $fields);
         }
     }
 
@@ -1742,46 +1527,31 @@ class QueryBuilder {
     }
 
     public function count() {
-        $this->applySoftDeleteScope();
-        $sql = $this->buildCountQuery();
-        // When unions are present, buildCountQuery() wraps the combined
-        // SELECT (minus its outer SELECT-list, which is blanked to '*' for
-        // counting) as a derived table, so it needs the matching binding
-        // set from getUnionWrappedBindings() — not the plain $this->bindings,
-        // and not the full getBindings() (which would include orphaned
-        // selectRaw() bindings for a SELECT list that isn't actually used).
-        $bindings = !empty($this->unions)
-            ? $this->getUnionWrappedBindings()
-            : array_merge($this->getFromSubBindings(), $this->bindings);
-        if (!empty($bindings)) {
-            return (int) $this->executeWithLogging(
-                fn() => $this->wpdb->get_var($this->wpdb->prepare($sql, ...$bindings)),
-                $sql,
-                $bindings
-            );
+        $query = $this->scopedQuery();
+        if ($query->groups || $query->havings || $query->unions || $query->isDistinct) {
+            $sql = 'SELECT COUNT(*) FROM (' . $query->buildSelectQuery() . ') AS wporm_count';
+            $bindings = $query->compiledBindings();
         } else {
-            return (int) $this->executeWithLogging(
-                fn() => $this->wpdb->get_var($sql),
-                $sql
-            );
+            $query->selects = ['COUNT(*)'];
+            $query->orders = [];
+            $query->limit = $query->offset = $query->lock = null;
+            $sql = $query->buildSelectQuery();
+            $bindings = $query->compiledBindings();
         }
+        return (int) $this->executeWithLogging(
+            fn() => $this->wpdb->get_var($this->prepareSql($sql, $bindings)), $sql, $bindings
+        );
     }
 
     public function delete() {
-        $this->applySoftDeleteScope();
-        $sql = $this->buildDeleteQuery();
-        if (!empty($this->bindings)) {
-            return $this->executeWithLogging(
-                fn() => $this->wpdb->query($this->wpdb->prepare($sql, ...$this->bindings)),
-                $sql,
-                $this->bindings
-            );
-        } else {
-            return $this->executeWithLogging(
-                fn() => $this->wpdb->query($sql),
-                $sql
-            );
+        if ($this->model->getSoftDeletes()) {
+            $value = $this->model->getSoftDeleteType() === 'boolean' ? 1 : current_time('mysql');
+            return $this->update([$this->model->getDeletedAtColumn() => $value]);
         }
+        $query = $this->scopedQuery();
+        $table = Helpers::quoteIdentifier($query->table);
+        $sql = $query->joins ? "DELETE $table FROM $table" : "DELETE FROM $table";
+        return $query->executeWrite($sql . $query->buildJoinClause(), $query->joinBindings());
     }
 
     /**
@@ -1790,8 +1560,8 @@ class QueryBuilder {
      * This executes a TRUNCATE TABLE statement for the current model table.
      */
     public function truncate() {
-        $sql = "TRUNCATE TABLE %s";
-        $sql = $this->wpdb->prepare( $sql, Helpers::quoteIdentifier($this->table) );
+        $this->requireWritableTable();
+        $sql = 'TRUNCATE TABLE ' . Helpers::quoteIdentifier($this->table);
         return $this->executeWithLogging(
             fn() => $this->wpdb->query($sql),
             $sql
@@ -1821,11 +1591,7 @@ class QueryBuilder {
      *       return $u;
      *   });
      *
-     * Nested calls are safe: the method tracks an internal depth counter and
-     * only issues START TRANSACTION / COMMIT / ROLLBACK at the outermost
-     * level, so inner calls participate in the outer transaction transparently
-     * (analogous to Eloquent's transaction nesting via savepoints, but
-     * without requiring SAVEPOINT support).
+     * Nested transactions use savepoints on the same connection.
      *
      * @param \Closure $callback Receives no arguments.
      * @param int $attempts Max number of tries before propagating the exception.
@@ -1847,7 +1613,7 @@ class QueryBuilder {
      * @return void
      */
     public function beginTransaction() {
-        $this->wpdb->query('START TRANSACTION');
+        self::beginOn($this->wpdb);
     }
 
     /**
@@ -1855,7 +1621,7 @@ class QueryBuilder {
      * @return void
      */
     public function commit() {
-        $this->wpdb->query('COMMIT');
+        self::finishOn($this->wpdb, true);
     }
 
     /**
@@ -1863,7 +1629,7 @@ class QueryBuilder {
      * @return void
      */
     public function rollBack() {
-        $this->wpdb->query('ROLLBACK');
+        self::finishOn($this->wpdb, false);
     }
 
     /**
@@ -1904,33 +1670,61 @@ class QueryBuilder {
     }
 
     public static function runTransaction($wpdb, \Closure $callback, int $attempts = 1) {
-        $attempts = max(1, $attempts);
-
-        for ($currentAttempt = 1; $currentAttempt <= $attempts; $currentAttempt++) {
+        $outermost = empty(self::$transactionLevels[spl_object_id($wpdb)]);
+        $attempts = $outermost ? max(1, $attempts) : 1;
+        for ($attempt = 1; ; $attempt++) {
+            self::beginOn($wpdb);
             try {
-                if ($wpdb->query('START TRANSACTION') === false) {
-                    throw new \RuntimeException(
-                        'Unable to start database transaction: ' . ($wpdb->last_error ?: 'unknown database error')
-                    );
-                }
-
                 $result = $callback();
-                if ($wpdb->query('COMMIT') === false) {
-                    throw new \RuntimeException(
-                        'Unable to commit database transaction: ' . ($wpdb->last_error ?: 'unknown database error')
-                    );
-                }
+                self::finishOn($wpdb, true);
                 return $result;
             } catch (\Throwable $e) {
-                $wpdb->query('ROLLBACK');
-
-                // Retry only on deadlock (1213) or lock-wait timeout (1205).
-                if ($currentAttempt < $attempts && static::causedByDeadlock($e)) {
-                    continue;
+                try {
+                    self::finishOn($wpdb, false);
+                } catch (\RuntimeException $rollbackError) {
+                    // InnoDB drops all savepoints when a deadlock rolls back the transaction.
+                    if (!self::causedByDeadlock($e)) {
+                        throw new \RuntimeException($rollbackError->getMessage(), 0, $e);
+                    }
                 }
-
-                throw $e;
+                if ($attempt >= $attempts || !self::causedByDeadlock($e)) {
+                    throw $e;
+                }
             }
+        }
+    }
+
+    private static function beginOn($wpdb): void {
+        $id = spl_object_id($wpdb);
+        $level = (self::$transactionLevels[$id] ?? 0) + 1;
+        $sql = $level === 1 ? 'START TRANSACTION' : 'SAVEPOINT wporm_' . $level;
+        if ($wpdb->query($sql) === false) {
+            throw new \RuntimeException('Unable to start database transaction: ' . $wpdb->last_error);
+        }
+        self::$transactionLevels[$id] = $level;
+    }
+
+    private static function finishOn($wpdb, bool $commit): void {
+        $id = spl_object_id($wpdb);
+        $level = self::$transactionLevels[$id] ?? 0;
+        if (!$level) {
+            return;
+        }
+        $sql = $commit ? 'COMMIT' : 'ROLLBACK';
+        if ($level > 1) {
+            $sql = ($commit ? 'RELEASE SAVEPOINT ' : 'ROLLBACK TO SAVEPOINT ') . 'wporm_' . $level;
+        }
+        $result = $wpdb->query($sql);
+        // A failed commit is still eligible for rollback by the caller.
+        if (!$commit || $result !== false) {
+            if ($level === 1) {
+                unset(self::$transactionLevels[$id]);
+            } else {
+                self::$transactionLevels[$id] = $level - 1;
+            }
+        }
+        if ($result === false) {
+            throw new \RuntimeException("Transaction command $sql failed: " . $wpdb->last_error);
         }
     }
 
@@ -1953,9 +1747,16 @@ class QueryBuilder {
     }
 
     public function __call($method, $parameters) {
+        if ($this->model instanceof Model && in_array($method, ['withTrashed', 'onlyTrashed', 'withoutTrashed'], true)) {
+            return $this->model::$method($this);
+        }
         $scopeMethod = 'scope' . ucfirst($method);
         if (method_exists($this->model, $scopeMethod)) {
-            return $this->model->scope($method, ...$parameters);
+            $this->groupWhereSlice(0);
+            $before = count($this->wheres);
+            $result = $this->model->$scopeMethod($this, ...$parameters);
+            $this->groupWhereSlice($before);
+            return $result ?? $this;
         }
 
         if (strpos($method, 'where') === 0) {
@@ -2105,16 +1906,18 @@ class QueryBuilder {
     }
 
     public function whereJsonContains($column, $value) {
+        $json = json_encode($value, JSON_THROW_ON_ERROR);
         $jsonPath = $this->parseJsonPath($column);
         $this->wheres[] = "JSON_CONTAINS(JSON_EXTRACT($jsonPath), %s)";
-        $this->bindings[] = is_array($value) ? json_encode($value) : json_encode([$value]);
+        $this->bindings[] = $json;
         return $this;
     }
 
     public function orWhereJsonContains($column, $value) {
+        $json = json_encode($value, JSON_THROW_ON_ERROR);
         $jsonPath = $this->parseJsonPath($column);
         $this->wheres[] = "OR JSON_CONTAINS(JSON_EXTRACT($jsonPath), %s)";
-        $this->bindings[] = is_array($value) ? json_encode($value) : json_encode([$value]);
+        $this->bindings[] = $json;
         return $this;
     }
 
@@ -2147,6 +1950,10 @@ class QueryBuilder {
      * Usage: ->join('table', 'table.col', '=', 'other.col')
      */
     public function join($table, $first = null, $operator = null, $second = null, $type = 'INNER') {
+        $type = strtoupper(trim($type));
+        if (!in_array($type, ['INNER', 'LEFT', 'RIGHT', 'CROSS'], true)) {
+            throw new \InvalidArgumentException('Unsupported join type.');
+        }
         if ($first instanceof \Closure) {
             // Support closure for advanced join conditions.
             // The sub-builder must NOT receive global scopes: its wheres are
@@ -2158,7 +1965,7 @@ class QueryBuilder {
             $this->joins[] = [
                 'type' => $type,
                 'table' => $table,
-                'clause' => $join->wheres ? '(' . implode(' AND ', $join->wheres) . ')' : '1=1',
+                'clause' => $join->wheres ? '(' . $join->buildWhereClause() . ')' : '1=1',
                 'bindings' => $join->bindings,
             ];
         } elseif ($first && $operator && $second) {
@@ -2348,11 +2155,14 @@ class QueryBuilder {
             $scope = static::$scopeInstances[$scope];
         }
 
+        $this->groupWhereSlice(0);
+        $before = count($this->wheres);
         if ($scope instanceof \MJ\WPORM\Scopes\ScopeInterface) {
             $scope->apply($this, $this->model);
         } elseif (is_callable($scope)) {
             $scope($this, $this->model);
         }
+        $this->groupWhereSlice($before);
 
         return $this;
     }
@@ -2361,7 +2171,7 @@ class QueryBuilder {
      * Return the raw SQL with placeholders (for debugging).
      */
     public function toSql() {
-        return $this->buildSelectQuery();
+        return $this->forHydration()->buildSelectQuery();
     }
 
     /**
@@ -2376,9 +2186,22 @@ class QueryBuilder {
      * correctly.
      */
     public function getBindings() {
+        return $this->forHydration()->compiledBindings();
+    }
+
+    private function joinBindings(): array {
+        $bindings = [];
+        foreach ($this->joins as $join) {
+            $bindings = array_merge($bindings, $join['bindings']);
+        }
+        return $bindings;
+    }
+
+    private function compiledBindings(): array {
         return [
             ...$this->getSelectBindings(),
             ...$this->getFromSubBindings(),
+            ...$this->joinBindings(),
             ...$this->bindings,
             ...$this->getGroupByBindings(),
             ...$this->getHavingBindings(),
@@ -2388,13 +2211,7 @@ class QueryBuilder {
     }
 
     /**
-     * Bindings contributed by the fromSub() derived table, which must appear
-     * BEFORE SELECT and WHERE bindings in the final prepared statement because
-     * the derived table SQL is rendered first (inside the FROM clause SQL
-     * position doesn't matter for $wpdb->prepare — bindings are positional in
-     * the order placeholders appear left-to-right in the SQL string; the FROM
-     * derived-table subquery appears before WHERE in the SQL, so its bindings
-     * must come first).
+     * Bindings for the derived FROM table follow the SELECT-list bindings.
      */
     protected function getFromSubBindings(): array {
         return $this->fromSub ? $this->fromSub['bindings'] : [];
@@ -2462,8 +2279,9 @@ class QueryBuilder {
      * Dump the SQL and bindings for debugging.
      */
     public function dumpSql() {
-        $sql = $this->toSql();
-        $bindings = $this->getBindings();
+        $query = $this->forHydration();
+        $sql = $query->buildSelectQuery();
+        $bindings = $query->compiledBindings();
         if (php_sapi_name() === 'cli') {
             echo "[WPORM][dumpSql] SQL: $sql\n";
             echo "[WPORM][dumpSql] Bindings: ".print_r($bindings, true)."\n";
@@ -2480,8 +2298,9 @@ class QueryBuilder {
      * Returns the SQL string with bindings interpolated for debugging.
      */
     public function toRawSQL() {
-        $sql = $this->toSql();
-        $bindings = $this->getBindings();
+        $query = $this->forHydration();
+        $sql = $query->buildSelectQuery();
+        $bindings = $query->compiledBindings();
         if (empty($bindings)) return $sql;
         // Use wpdb->prepare to safely interpolate bindings for debugging
         return $this->wpdb->prepare($sql, ...$bindings);
@@ -2489,18 +2308,14 @@ class QueryBuilder {
 
     // Helper to convert 'col->foo->bar' to JSON_EXTRACT(col, '$.foo.bar')
     protected function parseJsonPath($column) {
-        if (strpos($column, '->') === false && strpos($column, '=>') === false) {
-            return $column;
-        }
-        $col = str_replace('=>', '->', $column);
-        $parts = explode('->', $col);
-        $field = array_shift($parts);
+        $parts = explode('->', str_replace('=>', '->', $column));
+        $field = Helpers::quoteIdentifier(array_shift($parts));
         $path = '$';
-        foreach ($parts as $p) {
-            $p = trim($p, "'\"");
-            $path .= "." . $p;
+        foreach ($parts as $part) {
+            $path .= '.' . trim($part, "'\"");
         }
-        return "$field, '$path'";
+        $this->bindings[] = $path;
+        return "$field, %s";
     }
 
     /**
@@ -2664,7 +2479,6 @@ class QueryBuilder {
      * @return string
      */
     protected function buildUnionBranchSql(QueryBuilder $branch) {
-        $branch->applySoftDeleteScope();
         $sql = $branch->buildSelectQuery();
         if (isset($branch->limit) || isset($branch->offset) || !empty($branch->orders)) {
             return "($sql)";
@@ -2682,7 +2496,7 @@ class QueryBuilder {
     protected function getUnionBindings() {
         $bindings = [];
         foreach ($this->unions as $union) {
-            foreach ($union['query']->getBindings() as $value) {
+            foreach ($union['query']->compiledBindings() as $value) {
                 $bindings[] = $value;
             }
         }
@@ -2695,41 +2509,27 @@ class QueryBuilder {
      * Identifiers are already quoted at parse time (in where() / orWhere()).
      */
     protected function buildWhereClause() {
-        if (empty($this->wheres)) {
-            return '';
-        }
-        $where = '';
-        foreach ($this->wheres as $i => $clause) {
-            if ($i === 0) {
-                $where .= $clause;
+        return $this->compileConditions($this->wheres);
+    }
+
+    private function compileConditions(array $conditions): string {
+        $sql = '';
+        foreach ($conditions as $clause) {
+            $clause = trim($clause);
+            if ($sql === '') {
+                $sql = preg_replace('/^OR\s+/i', '', $clause);
             } else {
-                if (strpos(trim($clause), 'OR ') === 0) {
-                    $where .= ' ' . $clause;
-                } else {
-                    $where .= ' AND ' . $clause;
-                }
+                $sql .= (stripos($clause, 'OR ') === 0 ? ' ' : ' AND ') . $clause;
             }
         }
-        return $where;
+        return $sql;
     }
 
     protected function buildSelectQuery() {
         $where = $this->buildWhereClause();
-        // Quote columns in SELECT, passing raw entries through as-is.
-        // Cache the result so repeated buildSelectQuery() calls on the
-        // same builder (e.g. pluck → get → count) skip re-quoting.
-        if ($this->quotedSelectsCache === null || $this->quotedSelectsCache['selects'] !== $this->selects) {
-            $this->quotedSelectsCache = [
-                'selects' => $this->selects,
-                'quoted' => array_map(function($col) {
-                    if (is_array($col) && isset($col['raw'])) {
-                        return $col['raw'];
-                    }
-                    return Helpers::quoteIdentifier($col);
-                }, $this->selects),
-            ];
-        }
-        $selects = $this->quotedSelectsCache['quoted'];
+        $selects = array_map(function ($column) {
+            return is_array($column) ? $column['raw'] : Helpers::quoteIdentifier($column);
+        }, $this->selects ?: ['*']);
         $sql = "SELECT ";
         if ($this->isDistinct) {
             $sql .= "DISTINCT ";
@@ -2742,7 +2542,7 @@ class QueryBuilder {
         }
         $sql .= implode(", ", $selects) . " FROM " . $fromExpr;
         $sql .= $this->buildJoinClause();
-        if (!empty($where)) {
+        if ($where !== '') {
             $sql .= " WHERE $where";
         }
         // GROUP BY
@@ -2761,7 +2561,7 @@ class QueryBuilder {
             foreach ($this->havings as [$expr, $vals]) {
                 $havingParts[] = $expr;
             }
-            $sql .= " HAVING " . implode(' AND ', $havingParts);
+            $sql .= " HAVING " . $this->compileConditions($havingParts);
         }
         // UNION / UNION ALL — combine with each registered branch. If this
         // query itself carries an ORDER BY/LIMIT/OFFSET, those apply to the
@@ -2777,24 +2577,9 @@ class QueryBuilder {
                       . $this->buildUnionBranchSql($union['query']);
             }
         }
-        if (!empty($this->orders)) {
-            $orderParts = [];
-            foreach ($this->orders as $order) {
-                // Support raw order entries with bindings
-                if (is_array($order) && isset($order['raw'])) {
-                    $orderParts[] = $order['raw'];
-                    continue;
-                }
-                // Split by space to get column and direction
-                if (preg_match('/^([a-zA-Z0-9_\.]+)\s+(asc|desc)$/i', $order, $m)) {
-                    $orderParts[] = Helpers::quoteIdentifier($m[1]) . ' ' . strtoupper($m[2]);
-                } elseif (preg_match('/^([a-zA-Z0-9_\.]+)$/', $order, $m)) {
-                    $orderParts[] = Helpers::quoteIdentifier($m[1]);
-                } else {
-                    $orderParts[] = $order;
-                }
-            }
-            $sql .= " ORDER BY " . implode(", ", $orderParts);
+        $sql .= $this->buildOrderClause();
+        if ($this->offset !== null && $this->limit === null) {
+            $sql .= ' LIMIT 18446744073709551615';
         }
         if (isset($this->limit)) {
             $sql .= " LIMIT {$this->limit}";
@@ -2808,56 +2593,14 @@ class QueryBuilder {
         return $sql;
     }
 
-    /**
-     * Build a SELECT * wrapping the full unioned query as a derived table.
-     * Used by buildCountQuery() and aggregate() (sum/avg/min/max) when
-     * union()/unionAll() branches are present, since both need to operate
-     * on the *combined* result set rather than just the base query's rows.
-     *
-     * Temporarily swaps the outer query's SELECT list to a single '*'
-     * (the actual column list is irrelevant once wrapped in COUNT(*)/
-     * SUM(*)/etc., and leaving selectRaw() entries in place would otherwise
-     * orphan their bindings — present in getBindings() but absent from the
-     * generated SQL). The original select list is always restored before
-     * returning, even if buildSelectQuery() throws.
-     *
-     * @return string
-     */
-    protected function buildUnionWrappedSubquery() {
-        $selects = $this->selects;
-        $this->selects = ['*'];
-        try {
-            return $this->buildSelectQuery();
-        } finally {
-            $this->selects = $selects;
-        }
-    }
-
-    /**
-     * Bindings matching buildUnionWrappedSubquery()'s SQL exactly: the outer
-     * query's own WHERE/GROUP BY/HAVING bindings (no SELECT bindings, since
-     * the select list is blanked to '*' while wrapped), followed by every
-     * union branch's own bindings, followed by the outer ORDER BY bindings
-     * (relevant only if a branch's own LIMIT/ORDER forced the base query to
-     * be parenthesized; included for correctness/parity with getBindings()).
-     *
-     * @return array
-     */
-    protected function getUnionWrappedBindings() {
-        return array_merge(
-            $this->bindings,
-            $this->getGroupByBindings(),
-            $this->getHavingBindings(),
-            $this->getUnionBindings(),
-            $this->getOrderByBindings()
-        );
+    private function buildOrderClause(): string {
+        $orders = array_map(fn($order) => is_array($order) ? $order['raw'] : $order, $this->orders);
+        return $orders ? ' ORDER BY ' . implode(', ', $orders) : '';
     }
 
     /**
      * Render all registered JOIN clauses to a SQL string fragment.
-     * Shared by buildSelectQuery(), buildCountQuery(), and buildDeleteQuery()
-     * so that JOIN-dependent WHERE conditions (e.g. "profiles.user_id = users.id")
-     * work correctly in every context.
+     * Used by reads and writes that reference joined tables.
      *
      * @return string  Empty string when no joins are registered.
      */
@@ -2874,53 +2617,12 @@ class QueryBuilder {
             if ($type === 'CROSS') {
                 $sql .= " CROSS JOIN $table";
             } elseif ($join['clause']) {
-                $clause = preg_replace_callback('/([a-zA-Z0-9_]+\.[a-zA-Z0-9_]+)/', function ($m) {
-                    return Helpers::quoteIdentifier($m[1]);
-                }, $join['clause']);
-                $sql .= " $type JOIN $table ON {$clause}";
+                $sql .= " $type JOIN $table ON " . $join['clause'];
             } else {
                 $sql .= " $type JOIN $table";
             }
         }
 
-        return $sql;
-    }
-
-    protected function buildCountQuery() {
-        // When union()/unionAll() branches are registered, COUNT(*) must
-        // count rows in the *combined* result set (Eloquent's behavior),
-        // which requires wrapping the full unioned SELECT as a derived table
-        // rather than using the simple "SELECT COUNT(*) FROM table" form.
-        if (!empty($this->unions)) {
-            return "SELECT COUNT(*) FROM (" . $this->buildUnionWrappedSubquery() . ") AS wporm_union_count";
-        }
-
-        // FROM clause — honour fromSub() derived tables exactly as buildSelectQuery() does.
-        if ($this->fromSub !== null) {
-            $fromExpr = "({$this->fromSub['sql']}) AS " . Helpers::quoteIdentifier($this->fromSub['alias']);
-        } else {
-            $fromExpr = Helpers::quoteIdentifier($this->table);
-        }
-
-        $sql   = "SELECT COUNT(*) FROM " . $fromExpr;
-        $sql  .= $this->buildJoinClause();
-        $where = $this->buildWhereClause();
-        if (!empty($where)) {
-            $sql .= " WHERE $where";
-        }
-        return $sql;
-    }
-
-    protected function buildDeleteQuery() {
-        if ($this->fromSub !== null) {
-            throw new \RuntimeException('DELETE is not supported on derived tables (fromSub). Use a real table name instead.');
-        }
-        $sql   = "DELETE FROM " . Helpers::quoteIdentifier($this->table);
-        $sql  .= $this->buildJoinClause();
-        $where = $this->buildWhereClause();
-        if (!empty($where)) {
-            $sql .= " WHERE $where";
-        }
         return $sql;
     }
 
@@ -2937,7 +2639,7 @@ class QueryBuilder {
      * @param mixed   $constraint Closure|array|null — additional query constraints or
      *                            an options array (keys: 'constraint', 'disableGlobalScopes')
      */
-    protected function eagerLoadRelation(array &$models, $relation, $constraint = null) {
+    protected function eagerLoadRelation(array &$models, $relation, $constraint = null, array $nested = []) {
         if (empty($models)) return;
 
         $firstModel = $models[0];
@@ -2966,562 +2668,9 @@ class QueryBuilder {
             }
         }
 
-        // ── Call the relation on a *fresh* (attribute-less) instance so that
-        //    belongsTo / hasOne etc. don't embed a single concrete FK value
-        //    into the query — we always rebuild using whereIn below.        ──
-        $modelClass = get_class($firstModel);
-        $cacheKey   = $modelClass . '::' . $relation;
-        $sampleQuery = null;
-
-        if (isset(static::$relationContextCache[$cacheKey])) {
-            $ctx  = static::$relationContextCache[$cacheKey];
-            $type = $ctx['type'] ?? null;
-        } else {
-            $sampleQuery = (new $modelClass)->$relation();
-
-            if (!($sampleQuery instanceof \MJ\WPORM\QueryBuilder)) {
-                return;
-            }
-
-            $ctx  = $sampleQuery->getRelationContext();
-            $type = $ctx['type'] ?? null;
-            static::$relationContextCache[$cacheKey] = $ctx;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // belongsTo — FK lives on *this* model, PK lives on the related model
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'belongsTo') {
-            $foreignKey = $ctx['foreignKey'];
-            $ownerKey   = $ctx['ownerKey'];
-            $relClass   = $ctx['related'];
-
-            if (is_array($foreignKey) || is_array($ownerKey)) {
-                $foreignKey = array_values((array) $foreignKey);
-                $ownerKey = array_values((array) $ownerKey);
-                if (count($foreignKey) !== count($ownerKey)) {
-                    throw new \InvalidArgumentException('Composite relationship key counts must match.');
-                }
-                $tuples = [];
-                foreach ($models as $m) {
-                    $tuple = [];
-                    $valid = true;
-                    foreach ($foreignKey as $key) {
-                        $value = $m->$key;
-                        $tuple[] = $value;
-                        $valid = $valid && $value !== null;
-                    }
-                    if ($valid) {
-                        $tuples[] = $tuple;
-                    }
-                }
-                if (empty($tuples)) {
-                    foreach ($models as $m) $m->setEagerLoaded($relation, null);
-                    return;
-                }
-                $query = $relClass::query(!$disableGlobalScopes)->whereCompositeIn($ownerKey, $tuples);
-                $this->applyRelationColumnSelect($query, $ownerKey, $selectColumns);
-                if ($constraint) $constraint($query);
-
-                $map = [];
-                foreach ($query->get() as $rel) {
-                    $map[$this->relationTupleKey($ownerKey, $rel)] = $rel;
-                }
-                foreach ($models as $m) {
-                    $key = $this->modelTupleKey($foreignKey, $m);
-                    $m->setEagerLoaded($relation, $map[$key] ?? null);
-                }
-                return;
-            }
-
-            $ids = array_values(array_unique(array_filter(
-                array_map(fn($m) => $m->$foreignKey, $models),
-                fn($id) => $id !== null
-            )));
-
-            if (empty($ids)) {
-                foreach ($models as $m) $m->setEagerLoaded($relation, null);
-                return;
-            }
-
-            $query = $relClass::query(!$disableGlobalScopes)->whereIn($ownerKey, $ids);
-            $this->applyRelationColumnSelect($query, [$ownerKey], $selectColumns);
-            if ($constraint) $constraint($query);
-
-            $map = [];
-            foreach ($query->get() as $rel) {
-                $key = $rel->$ownerKey;
-                if ($key !== null) {
-                    $map[$key] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$foreignKey));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // hasOne — FK on related table, single result per parent
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'hasOne') {
-            $foreignKey = $ctx['foreignKey'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            if (is_array($foreignKey) || is_array($localKey)) {
-                $foreignKey = array_values((array) $foreignKey);
-                $localKey = array_values((array) $localKey);
-                if (count($foreignKey) !== count($localKey)) {
-                    throw new \InvalidArgumentException('Composite relationship key counts must match.');
-                }
-                $tuples = [];
-                foreach ($models as $m) {
-                    $tuple = [];
-                    foreach ($localKey as $key) {
-                        $tuple[] = $m->$key;
-                    }
-                    $tuples[] = $tuple;
-                }
-                $query = $relClass::query(!$disableGlobalScopes)->whereCompositeIn($foreignKey, $tuples);
-                $this->applyRelationColumnSelect($query, $foreignKey, $selectColumns);
-                if ($constraint) $constraint($query);
-
-                $map = [];
-                foreach ($query->get() as $rel) {
-                    $key = $this->relationTupleKey($foreignKey, $rel);
-                    if (!isset($map[$key])) {
-                        $map[$key] = $rel;
-                    }
-                }
-                foreach ($models as $m) {
-                    $key = $this->modelTupleKey($localKey, $m);
-                    $m->setEagerLoaded($relation, $map[$key] ?? null);
-                }
-                return;
-            }
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query(!$disableGlobalScopes)->whereIn($foreignKey, $ids);
-            $this->applyRelationColumnSelect($query, [$foreignKey], $selectColumns);
-            if ($constraint) $constraint($query);
-
-            $map = [];
-            foreach ($query->get() as $rel) {
-                // Keep only the first match (hasOne semantics)
-                $key = $rel->$foreignKey;
-                if ($key !== null && !isset($map[$key])) {
-                    $map[$key] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // hasOneOfMany — single record with ordering from hasMany relationship
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'hasOneOfMany') {
-            $foreignKey = $ctx['foreignKey'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            if (is_array($foreignKey) || is_array($localKey)) {
-                $foreignKey = array_values((array) $foreignKey);
-                $localKey = array_values((array) $localKey);
-                if (count($foreignKey) !== count($localKey)) {
-                    throw new \InvalidArgumentException('Composite relationship key counts must match.');
-                }
-                $tuples = [];
-                foreach ($models as $m) {
-                    $tuple = [];
-                    foreach ($localKey as $key) {
-                        $tuple[] = $m->$key;
-                    }
-                    $tuples[] = $tuple;
-                }
-                $query = $relClass::query(!$disableGlobalScopes)->whereCompositeIn($foreignKey, $tuples);
-                $this->applyRelationColumnSelect($query, $foreignKey, $selectColumns);
-
-                if ($sampleQuery === null) {
-                    $sampleQuery = (new $modelClass)->$relation();
-                }
-                foreach ($sampleQuery->orders ?? [] as $order) {
-                    if (is_array($order) && isset($order['raw'])) {
-                        $query->reorder()->orderByRaw($order['raw'], $order['bindings'] ?? []);
-                    } elseif (preg_match('/^([a-zA-Z0-9_\.]+)\s+(asc|desc)$/i', $order, $m)) {
-                        $query->orderBy($m[1], strtolower($m[2]));
-                    } elseif (preg_match('/^([a-zA-Z0-9_\.]+)$/', $order, $m)) {
-                        $query->orderBy($m[1], 'asc');
-                    }
-                }
-                if ($constraint) $constraint($query);
-
-                $map = [];
-                foreach ($query->get() as $rel) {
-                    $key = $this->relationTupleKey($foreignKey, $rel);
-                    if (!isset($map[$key])) $map[$key] = $rel;
-                }
-                foreach ($models as $m) {
-                    $key = $this->modelTupleKey($localKey, $m);
-                    $m->setEagerLoaded($relation, $map[$key] ?? null);
-                }
-                return;
-            }
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query(!$disableGlobalScopes)
-                ->whereIn($foreignKey, $ids);
-            $this->applyRelationColumnSelect($query, [$foreignKey], $selectColumns);
-
-            // Apply ordering from the sample query (latestOfMany, oldestOfMany, etc.)
-            // Orders are stored as strings like "column direction" or arrays with 'raw' key
-            if ($sampleQuery === null) {
-                $sampleQuery = (new $modelClass)->$relation();
-            }
-            foreach ($sampleQuery->orders ?? [] as $order) {
-                if (is_array($order) && isset($order['raw'])) {
-                    $query->reorder()->orderByRaw($order['raw'], $order['bindings'] ?? []);
-                } elseif (preg_match('/^([a-zA-Z0-9_\.]+)\s+(asc|desc)$/i', $order, $m)) {
-                    $query->orderBy($m[1], strtolower($m[2]));
-                } elseif (preg_match('/^([a-zA-Z0-9_\.]+)$/', $order, $m)) {
-                    $query->orderBy($m[1], 'asc');
-                }
-            }
-
-            if ($constraint) $constraint($query);
-
-            $map = [];
-            foreach ($query->get() as $rel) {
-                // Keep only the first match per parent (hasOneOfMany semantics)
-                $key = $rel->$foreignKey;
-                if ($key !== null && !isset($map[$key])) {
-                    $map[$key] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // hasMany — FK on related table, multiple results per parent
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'hasMany') {
-            $foreignKey = $ctx['foreignKey'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            if (is_array($foreignKey) || is_array($localKey)) {
-                $foreignKey = array_values((array) $foreignKey);
-                $localKey = array_values((array) $localKey);
-                if (count($foreignKey) !== count($localKey)) {
-                    throw new \InvalidArgumentException('Composite relationship key counts must match.');
-                }
-                $tuples = [];
-                foreach ($models as $m) {
-                    $tuple = [];
-                    foreach ($localKey as $key) {
-                        $tuple[] = $m->$key;
-                    }
-                    $tuples[] = $tuple;
-                }
-                $query = $relClass::query(!$disableGlobalScopes)->whereCompositeIn($foreignKey, $tuples);
-                $this->applyRelationColumnSelect($query, $foreignKey, $selectColumns);
-                if ($constraint) $constraint($query);
-
-                $grouped = [];
-                foreach ($query->get() as $rel) {
-                    $key = $this->relationTupleKey($foreignKey, $rel);
-                    $grouped[$key][] = $rel;
-                }
-                foreach ($models as $m) {
-                    $key = $this->modelTupleKey($localKey, $m);
-                    $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($grouped[$key] ?? [], $relClass));
-                }
-                return;
-            }
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query(!$disableGlobalScopes)->whereIn($foreignKey, $ids);
-            $this->applyRelationColumnSelect($query, [$foreignKey], $selectColumns);
-            if ($constraint) $constraint($query);
-
-            $grouped = [];
-            foreach ($query->get() as $rel) {
-                $key = $rel->$foreignKey;
-                if ($key !== null) {
-                    $grouped[$key][] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // belongsToMany — many-to-many via pivot table
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'belongsToMany') {
-            $pivotTable      = $ctx['pivotTable'];
-            $foreignPivotKey = $ctx['foreignPivotKey']; // FK for *this* model on pivot
-            $relatedPivotKey = $ctx['relatedPivotKey']; // FK for related model on pivot
-            $localKey        = $ctx['localKey'];
-            $relatedTable    = $ctx['relatedTable'];
-            $relClass        = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $relatedInstance = new $relClass;
-            $relatedPK       = $relatedInstance->getPrimaryKey();
-
-            // Create the base query with the pivot FK aliased for grouping.
-            // When column limiting is active, replace the related-table `*`
-            // with the requested (table-qualified) columns; the pivot-FK
-            // grouping alias is always kept.
-            $query = $relClass::query(!$disableGlobalScopes);
-            if ($selectColumns !== null) {
-                $query->select(array_merge(
-                    array_map(fn($c) => "$relatedTable.$c", array_values(array_unique($selectColumns))),
-                    ["$pivotTable.$foreignPivotKey as _pivot_fk"]
-                ));
-            } else {
-                $query->select(["$relatedTable.*", "$pivotTable.$foreignPivotKey as _pivot_fk"]);
-            }
-            $query->join($pivotTable, "$relatedTable.$relatedPK", '=', "$pivotTable.$relatedPivotKey")
-                ->whereIn("$pivotTable.$foreignPivotKey", $ids);
-
-            // Apply the constraint closure FIRST — user may call withPivot/withTimestamps/using
-            if ($constraint) $constraint($query);
-
-            // Read pivot configuration AFTER the constraint has run
-            $pivotColumns   = $query->getPivotColumns();
-            $pivotTimestamps = $query->getPivotTimestamps();
-            $pivotClass     = $query->getPivotClass() ?? Pivot::class;
-
-            // Add additional pivot column selects
-            foreach ($pivotColumns as $col) {
-                $query->selectRaw("$pivotTable.$col as _pivot_$col");
-            }
-
-            // Add pivot timestamps if requested (skip if already included via withPivot)
-            if ($pivotTimestamps) {
-                if (!in_array('created_at', $pivotColumns, true)) {
-                    $query->selectRaw("$pivotTable.created_at as _pivot_created_at");
-                }
-                if (!in_array('updated_at', $pivotColumns, true)) {
-                    $query->selectRaw("$pivotTable.updated_at as _pivot_updated_at");
-                }
-            }
-
-            $hasPivotData = !empty($pivotColumns) || $pivotTimestamps;
-            $grouped = [];
-            foreach ($query->get() as $rel) {
-                $pivotFk = $rel->_pivot_fk ?? null;
-                if ($pivotFk !== null) {
-                    $rel->forgetAttribute('_pivot_fk');
-
-                    if ($hasPivotData) {
-                        $pivotData = [$foreignPivotKey => $pivotFk];
-
-                        foreach ($pivotColumns as $col) {
-                            $pivotKey = "_pivot_$col";
-                            $pivotData[$col] = $rel->$pivotKey ?? null;
-                            $rel->forgetAttribute($pivotKey);
-                        }
-
-                        if ($pivotTimestamps && !in_array('created_at', $pivotColumns, true)) {
-                            $pivotData['created_at'] = $rel->_pivot_created_at ?? null;
-                            $rel->forgetAttribute('_pivot_created_at');
-                        }
-                        if ($pivotTimestamps && !in_array('updated_at', $pivotColumns, true)) {
-                            $pivotData['updated_at'] = $rel->_pivot_updated_at ?? null;
-                            $rel->forgetAttribute('_pivot_updated_at');
-                        }
-
-                        $rel->setEagerLoaded('pivot', new $pivotClass(null, $pivotData, $rel));
-                    }
-
-                    $grouped[$pivotFk][] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // hasManyThrough — results reached via an intermediate (through) table
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'hasManyThrough') {
-            $firstKey    = $ctx['firstKey'];    // FK on through table → this model
-            $secondKey   = $ctx['secondKey'];   // FK on related table → through table
-            $localKey    = $ctx['localKey'];    // PK on this model
-            $relatedTable  = $ctx['relatedTable'];
-            $throughTable  = $ctx['throughTable'];
-            $throughPK     = $ctx['throughPK'];
-            $relClass      = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            // Fetch related rows with the through-table FK so we can group by parent.
-            // Column limiting replaces the related-table `*` with the requested
-            // (table-qualified) columns; the grouping alias is always kept.
-            $query = $relClass::query(!$disableGlobalScopes);
-            if ($selectColumns !== null) {
-                $query->select(array_merge(
-                    array_map(fn($c) => "$relatedTable.$c", array_values(array_unique($selectColumns))),
-                    ["$throughTable.$firstKey as _through_fk"]
-                ));
-            } else {
-                $query->select(["$relatedTable.*", "$throughTable.$firstKey as _through_fk"]);
-            }
-            $query->join($throughTable, "$relatedTable.$secondKey", '=', "$throughTable.$throughPK")
-                ->whereIn("$throughTable.$firstKey", $ids);
-
-            if ($constraint) $constraint($query);
-
-            $grouped = [];
-            foreach ($query->get() as $rel) {
-                $throughFk = $rel->_through_fk ?? null;
-                if ($throughFk !== null) {
-                    // Remove internal alias from output.
-                    $rel->forgetAttribute('_through_fk');
-                    $grouped[$throughFk][] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // hasOneThrough — single record reached via an intermediate table
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'hasOneThrough') {
-            $firstKey    = $ctx['firstKey'];
-            $secondKey   = $ctx['secondKey'];
-            $localKey    = $ctx['localKey'];
-            $relatedTable  = $ctx['relatedTable'];
-            $throughTable  = $ctx['throughTable'];
-            $throughPK     = $ctx['throughPK'];
-            $relClass      = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query(!$disableGlobalScopes);
-            if ($selectColumns !== null) {
-                $query->select(array_merge(
-                    array_map(fn($c) => "$relatedTable.$c", array_values(array_unique($selectColumns))),
-                    ["$throughTable.$firstKey as _through_fk"]
-                ));
-            } else {
-                $query->select(["$relatedTable.*", "$throughTable.$firstKey as _through_fk"]);
-            }
-            $query->join($throughTable, "$relatedTable.$secondKey", '=', "$throughTable.$throughPK")
-                ->whereIn("$throughTable.$firstKey", $ids);
-
-            if ($constraint) $constraint($query);
-
-            $map = [];
-            foreach ($query->get() as $rel) {
-                $throughFk = $rel->_through_fk ?? null;
-                if ($throughFk !== null) {
-                    $rel->forgetAttribute('_through_fk');
-                    // Keep only the first match per parent (hasOne-style semantics)
-                    if (!isset($map[$throughFk])) {
-                        $map[$throughFk] = $rel;
-                    }
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // morphOne — polymorphic one-to-one. Same shape as hasOne, plus a
-        // "type" column filter so only rows owned by *this* model class (or
-        // its morph-map alias) are matched.
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'morphOne') {
-            $morphType  = $ctx['morphType'];
-            $morphId    = $ctx['morphId'];
-            $morphClass = $ctx['morphClass'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query(!$disableGlobalScopes)
-                ->where($morphType, $morphClass)
-                ->whereIn($morphId, $ids);
-            $this->applyRelationColumnSelect($query, [$morphId], $selectColumns);
-            if ($constraint) $constraint($query);
-
-            $map = [];
-            foreach ($query->get() as $rel) {
-                // Keep only the first match per parent (hasOne-style semantics).
-                $key = $rel->$morphId;
-                if ($key !== null && !isset($map[$key])) {
-                    $map[$key] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // morphMany — polymorphic one-to-many. Same idea as morphOne but
-        // resolves to a Collection per parent.
-        // ══════════════════════════════════════════════════════════════════════
-        if ($type === 'morphMany') {
-            $morphType  = $ctx['morphType'];
-            $morphId    = $ctx['morphId'];
-            $morphClass = $ctx['morphClass'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query(!$disableGlobalScopes)
-                ->where($morphType, $morphClass)
-                ->whereIn($morphId, $ids);
-            $this->applyRelationColumnSelect($query, [$morphId], $selectColumns);
-            if ($constraint) $constraint($query);
-
-            $grouped = [];
-            foreach ($query->get() as $rel) {
-                $key = $rel->$morphId;
-                if ($key !== null) {
-                    $grouped[$key][] = $rel;
-                }
-            }
-            foreach ($models as $m) {
-                $m->setEagerLoaded($relation, new \MJ\WPORM\Collection($this->lookupRelation($grouped, $m->$localKey, []), $relClass));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // morphTo — inverse polymorphic. Parent rows may point to *different*
-        // related model classes, so models are first grouped by their own
-        // "type" column value, then one batched whereIn() query runs per
-        // distinct related class found in the result set (still N+1-free:
-        // one query per distinct type present, not per row).
-        // ══════════════════════════════════════════════════════════════════════
+        $query = $this->relationForBatch($relation);
+        $ctx = $query->relationContext;
+        $type = $ctx['type'];
         if ($type === 'morphTo') {
             $morphType = $ctx['morphType'];
             $morphId   = $ctx['morphId'];
@@ -3540,7 +2689,7 @@ class QueryBuilder {
 
             foreach ($byType as $rawType => $group) {
                 $relClass = \MJ\WPORM\Model::getMorphedModel($rawType);
-                if (!class_exists($relClass)) {
+                if (!is_subclass_of($relClass, Model::class)) {
                     foreach ($group as $m) {
                         $m->setEagerLoaded($relation, null);
                     }
@@ -3552,8 +2701,10 @@ class QueryBuilder {
 
                 $ids = array_values(array_unique(array_map(fn($m) => $m->$morphId, $group)));
 
-                $query = $relClass::query(!$disableGlobalScopes)->whereIn($ownerKey, $ids);
-                $this->applyRelationColumnSelect($query, [$ownerKey], $selectColumns);
+                $query = $relClass::query(!$disableGlobalScopes)->with($nested)->whereIn($ownerKey, $ids);
+                if ($selectColumns !== null) {
+                    $query->select(array_unique(array_merge($selectColumns, [$ownerKey])));
+                }
                 if ($constraint) $constraint($query);
 
                 $map = [];
@@ -3564,539 +2715,198 @@ class QueryBuilder {
                     }
                 }
                 foreach ($group as $m) {
-                    $m->setEagerLoaded($relation, $this->lookupRelation($map, $m->$morphId));
+                    $m->setEagerLoaded($relation, $map[$m->$morphId] ?? null);
                 }
             }
             return;
         }
 
-        // ── Unknown / unsupported relation type: no-op (fail silently) ───────
-    }
-
-    /**
-     * Apply a limited column selection to a relation's query, automatically
-     * keeping the mapping key column(s) required to distribute results back
-     * onto the parent models (Eloquent does the same for its eager loads).
-     *
-     * @param QueryBuilder $query      The relation query being built.
-     * @param array        $keyColumns Mapping column(s) on the related table that must be selected.
-     * @param array|null   $columns    User-requested columns, or null for no limiting.
-     * @return void
-     */
-    protected function applyRelationColumnSelect($query, array $keyColumns, ?array $columns): void {
-        if ($columns === null || $columns === []) {
-            return;
+        $query->with($nested);
+        if ($disableGlobalScopes) {
+            $query->withoutGlobalScopes();
         }
-        $query->select(array_values(array_unique(array_merge($keyColumns, $columns))));
+        [$parentKeys, $relatedKeys] = $query->relationKeys();
+        $single = in_array($type, ['belongsTo', 'hasOne', 'hasOneOfMany', 'hasOneThrough', 'morphOne'], true);
+        $matches = [];
+        if ($query->constrainToParents($models, $parentKeys, $relatedKeys)) {
+            if ($selectColumns !== null) {
+                $columns = array_map(fn($column) => $query->table . '.' . $column, $selectColumns);
+                foreach ($relatedKeys as $key) {
+                    if (strpos($key, $query->table . '.') === 0) {
+                        $columns[] = $key;
+                    }
+                }
+                $query->select(array_unique($columns));
+            }
+            if ($constraint) {
+                $constraint($query);
+            }
+            if (!$query->selects) {
+                $query->selects = [$query->table . '.*'];
+            }
+            $aliases = $query->selectMatchingKeys($relatedKeys);
+            foreach ($query->get() as $row) {
+                $key = $this->tupleKey($row, $aliases);
+                foreach ($aliases as $alias) {
+                    $row->forgetAttribute($alias);
+                }
+                $matches[$key][] = $row;
+            }
+        }
+        foreach ($models as $parent) {
+            $rows = $matches[$this->tupleKey($parent, $parentKeys)] ?? [];
+            $parent->setEagerLoaded($relation, $single ? ($rows[0] ?? null) : new Collection($rows, $ctx['related']));
+        }
     }
 
-    /**
-     * A null relationship key never matches a row, including one keyed by ''.
-     */
-    private function lookupRelation(array $dictionary, $key, $default = null) {
-        return $key === null ? $default : ($dictionary[$key] ?? $default);
+    /** Keep the declared joins, scopes, filters and ordering, replacing only the single-parent predicates. */
+    private function relationForBatch($relation): self {
+        if (!method_exists($this->model, $relation) || method_exists(Model::class, $relation)) {
+            throw new \InvalidArgumentException("Unknown relationship: $relation");
+        }
+        $query = $this->model->$relation();
+        if (!$query instanceof self || empty($query->relationContext['type'])) {
+            throw new \InvalidArgumentException("$relation must return a relationship query.");
+        }
+        $ctx = $query->relationContext;
+        $query->wheres = array_slice($query->wheres, $ctx['baseWhereCount']);
+        $query->bindings = array_slice($query->bindings, $ctx['baseBindingCount']);
+        $query->groupWhereSlice(0);
+        $query->limit = null;
+        if ($ctx['type'] === 'morphOne' || $ctx['type'] === 'morphMany') {
+            $query->where($query->table . '.' . $ctx['morphType'], $ctx['morphClass']);
+        }
+        return $query;
     }
 
-    /**
-     * Build a stable grouping key for a composite relationship tuple.
-     *
-     * @param array<int, string> $columns
-     * @param \MJ\WPORM\Model $model
-     * @return string
-     */
-    protected function modelTupleKey(array $columns, $model): string {
-        return serialize(array_map(function ($column) use ($model) {
-            return $model->$column;
+    /** Return the matching columns on the parent and the related query, respectively. */
+    private function relationKeys(): array {
+        $ctx = $this->relationContext;
+        $table = $this->table;
+        switch ($ctx['type']) {
+            case 'belongsTo':
+                $parent = $ctx['foreignKey'];
+                $related = $ctx['ownerKey'];
+                break;
+            case 'belongsToMany':
+                $parent = $ctx['localKey'];
+                $table = $ctx['pivotTable'];
+                $related = $ctx['foreignPivotKey'];
+                break;
+            case 'hasManyThrough':
+            case 'hasOneThrough':
+                $parent = $ctx['localKey'];
+                $table = $ctx['throughTable'];
+                $related = $ctx['firstKey'];
+                break;
+            case 'morphMany':
+            case 'morphOne':
+                $parent = $ctx['localKey'];
+                $related = $ctx['morphId'];
+                break;
+            default:
+                $parent = $ctx['localKey'];
+                $related = $ctx['foreignKey'];
+        }
+        return [(array) $parent, array_map(fn($key) => "$table.$key", (array) $related)];
+    }
+
+    private function selectMatchingKeys(array $columns): array {
+        $aliases = [];
+        foreach ($columns as $i => $column) {
+            $alias = '_wporm_key_' . $i;
+            $this->selects[] = "$column as $alias";
+            $aliases[] = $alias;
+        }
+        return $aliases;
+    }
+
+    private function tupleKey($row, array $columns): string {
+        if (count($columns) === 1) {
+            $value = $row->{$columns[0]};
+            return $value === null ? '' : 'v' . $value;
+        }
+        return serialize(array_map(function ($column) use ($row) {
+            $value = $row->$column;
+            return $value === null ? null : (string) $value;
         }, $columns));
     }
 
-    /**
-     * Build a stable grouping key from composite columns on a related model.
-     *
-     * @param array<int, string> $columns
-     * @param \MJ\WPORM\Model $model
-     * @return string
-     */
-    protected function relationTupleKey(array $columns, $model): string {
-        return $this->modelTupleKey($columns, $model);
-    }
-
-    /**
-     * Resolve a single withCount() relation onto an array of already-hydrated
-     * models, setting `{alias}` (default "{relation}_count") as a plain
-     * integer attribute on each model — not an eager-loaded relation object.
-     *
-     * Driven by the same relationContext metadata as eagerLoadRelation(), and
-     * uses exactly one grouped `COUNT(*) ... GROUP BY <foreign key>` query
-     * per relation (or, for belongsToMany/hasManyThrough, one joined grouped
-     * query), regardless of how many parent models are in the batch — never
-     * one query per row.
-     *
-     * @param array  &$models     Array of model instances to populate (mutated in-place)
-     * @param string  $relation   Name of the relation method on the model
-     * @param string  $alias      Output attribute name (e.g. "posts_count")
-     * @param callable|null $constraint Additional query constraints for the count subquery
-     */
-    protected function loadRelationCount(array &$models, $relation, $alias, $constraint = null) {
-        if (empty($models)) return;
-
-        $firstModel = $models[0];
-        if (!method_exists($firstModel, $relation)) {
-            foreach ($models as $m) { $m->_forceSetAttribute($alias, 0); }
-            return;
+    private function constrainToParents(array $parents, array $parentKeys, array $relatedKeys): bool {
+        $tuples = [];
+        foreach ($parents as $parent) {
+            $tuple = array_map(fn($key) => $parent->$key, $parentKeys);
+            if (!in_array(null, $tuple, true)) {
+                $tuples[serialize($tuple)] = $tuple;
+            }
         }
-
-        $modelClass = get_class($firstModel);
-        $cacheKey   = $modelClass . '::' . $relation;
-
-        if (isset(static::$relationContextCache[$cacheKey])) {
-            $ctx  = static::$relationContextCache[$cacheKey];
-            $type = $ctx['type'] ?? null;
+        if (!$tuples) {
+            return false;
+        }
+        if (count($relatedKeys) === 1) {
+            $this->whereIn($relatedKeys[0], array_column($tuples, 0));
         } else {
-            $sampleQuery = $firstModel->$relation();
-            if (!($sampleQuery instanceof \MJ\WPORM\QueryBuilder)) {
-                foreach ($models as $m) { $m->_forceSetAttribute($alias, 0); }
-                return;
-            }
-            $ctx  = $sampleQuery->getRelationContext();
-            $type = $ctx['type'] ?? null;
-            static::$relationContextCache[$cacheKey] = $ctx;
+            $this->whereCompositeIn($relatedKeys, $tuples);
         }
-
-        // ══════════════════════════════════════════════════════════════════
-        // hasOne / hasMany / hasOneOfMany — COUNT(*) GROUP BY foreignKey on the related table
-        // ══════════════════════════════════════════════════════════════════
-        if ($type === 'hasOne' || $type === 'hasMany' || $type === 'hasOneOfMany') {
-            $foreignKey = $ctx['foreignKey'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query()
-                ->select(["$foreignKey as _wporm_count_key", "COUNT(*) as _wporm_count"])
-                ->whereIn($foreignKey, $ids)
-                ->groupBy($foreignKey);
-            if ($constraint) $constraint($query);
-
-            $counts = $this->fetchGroupedCounts($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════
-        // belongsTo — COUNT(*) GROUP BY ownerKey on the related table
-        // ══════════════════════════════════════════════════════════════════
-        if ($type === 'belongsTo') {
-            $foreignKey = $ctx['foreignKey'];
-            $ownerKey   = $ctx['ownerKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_filter(
-                array_map(fn($m) => $m->$foreignKey, $models),
-                fn($id) => $id !== null
-            )));
-
-            if (empty($ids)) {
-                foreach ($models as $m) { $m->_forceSetAttribute($alias, 0); }
-                return;
-            }
-
-            $query = $relClass::query()
-                ->select(["$ownerKey as _wporm_count_key", "COUNT(*) as _wporm_count"])
-                ->whereIn($ownerKey, $ids)
-                ->groupBy($ownerKey);
-            if ($constraint) $constraint($query);
-
-            $counts = $this->fetchGroupedCounts($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$foreignKey, 0));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════
-        // belongsToMany — COUNT(*) GROUP BY pivot foreign key, joined through
-        // the pivot table (no need to touch the related table's own columns).
-        // ══════════════════════════════════════════════════════════════════
-        if ($type === 'belongsToMany') {
-            $pivotTable      = $ctx['pivotTable'];
-            $foreignPivotKey = $ctx['foreignPivotKey'];
-            $relatedPivotKey = $ctx['relatedPivotKey'];
-            $localKey        = $ctx['localKey'];
-            $relatedTable    = $ctx['relatedTable'];
-            $relClass        = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $relatedInstance = new $relClass;
-            $relatedPK       = $relatedInstance->getPrimaryKey();
-
-            $query = $relClass::query()
-                ->select([
-                    "$pivotTable.$foreignPivotKey as _wporm_count_key",
-                    "COUNT(*) as _wporm_count",
-                ])
-                ->join($pivotTable, "$relatedTable.$relatedPK", '=', "$pivotTable.$relatedPivotKey")
-                ->whereIn("$pivotTable.$foreignPivotKey", $ids)
-                ->groupBy("$pivotTable.$foreignPivotKey");
-            if ($constraint) $constraint($query);
-
-            $counts = $this->fetchGroupedCounts($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════
-        // hasManyThrough — COUNT(*) GROUP BY through-table foreign key,
-        // joined through the intermediate table.
-        // ══════════════════════════════════════════════════════════════════
-        if ($type === 'hasManyThrough' || $type === 'hasOneThrough') {
-            $firstKey     = $ctx['firstKey'];
-            $secondKey    = $ctx['secondKey'];
-            $localKey     = $ctx['localKey'];
-            $relatedTable = $ctx['relatedTable'];
-            $throughTable = $ctx['throughTable'];
-            $throughPK    = $ctx['throughPK'];
-            $relClass     = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query()
-                ->select([
-                    "$throughTable.$firstKey as _wporm_count_key",
-                    "COUNT(*) as _wporm_count",
-                ])
-                ->join($throughTable, "$relatedTable.$secondKey", '=', "$throughTable.$throughPK")
-                ->whereIn("$throughTable.$firstKey", $ids)
-                ->groupBy("$throughTable.$firstKey");
-            if ($constraint) $constraint($query);
-
-            $counts = $this->fetchGroupedCounts($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
-            }
-            return;
-        }
-
-        // ══════════════════════════════════════════════════════════════════
-        // morphOne / morphMany — COUNT(*) GROUP BY morphId, filtered to rows
-        // owned by this model's morph class.
-        // ══════════════════════════════════════════════════════════════════
-        if ($type === 'morphOne' || $type === 'morphMany') {
-            $morphId    = $ctx['morphId'];
-            $morphType  = $ctx['morphType'];
-            $morphClass = $ctx['morphClass'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query()
-                ->select(["$morphId as _wporm_count_key", "COUNT(*) as _wporm_count"])
-                ->where($morphType, $morphClass)
-                ->whereIn($morphId, $ids)
-                ->groupBy($morphId);
-            if ($constraint) $constraint($query);
-
-            $counts = $this->fetchGroupedCounts($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($counts, $m->$localKey, 0));
-            }
-            return;
-        }
-
-        // ── Unsupported relation type (e.g. morphTo): default to 0, matching
-        //    Eloquent's behavior of not supporting counts on morphTo. ───────
-        foreach ($models as $m) {
-            $m->_forceSetAttribute($alias, 0);
-        }
+        return true;
     }
 
-    /**
-     * Run a grouped "<key>, COUNT(*)" query built by loadRelationCount() and
-     * return a [groupKeyValue => count] map. Bypasses model hydration and
-     * Collection wrapping entirely (this is an aggregate row shape, not a
-     * row of the related model), reading directly via $wpdb.
-     *
-     * @param QueryBuilder $query
-     * @return array<int|string, int>
-     */
-    protected function fetchGroupedCounts(QueryBuilder $query): array {
-        $query->applySoftDeleteScope();
-        $sql = $query->buildSelectQuery();
-        $bindings = $query->getBindings();
-
-        if (!empty($bindings)) {
-            $rows = $this->executeWithLogging(
-                fn() => $this->wpdb->get_results($this->wpdb->prepare($sql, ...$bindings), OBJECT_K),
-                $sql,
-                $bindings
-            );
-        } else {
-            $rows = $this->executeWithLogging(
-                fn() => $this->wpdb->get_results($sql, OBJECT_K),
-                $sql
-            );
-        }
-
-        $counts = [];
-        if ($rows) {
-            foreach ($rows as $key => $row) {
-                $counts[$key] = (int) $row->_wporm_count;
-            }
-        }
-        return $counts;
-    }
-
-    /**
-     * Load an aggregate (SUM/AVG/MIN/MAX) of a related column onto each model.
-     *
-     * @param array   &$models
-     * @param string  $relation   Relation method name
-     * @param string  $column     Column on the related table to aggregate
-     * @param string  $function   One of sum, avg, min, max
-     * @param string  $alias      Attribute name to write on each model
-     * @param callable|null $constraint
-     */
+    /** Fetch the aggregate for every parent in one grouped query. */
     protected function loadRelationAggregate(array &$models, $relation, string $column, string $function, string $alias, $constraint = null) {
-        if (empty($models)) return;
-
-        $firstModel = $models[0];
-        if (!method_exists($firstModel, $relation)) {
-            foreach ($models as $m) { $m->_forceSetAttribute($alias, null); }
-            return;
-        }
-
-        $modelClass = get_class($firstModel);
-        $cacheKey   = $modelClass . '::' . $relation;
-
-        if (isset(static::$relationContextCache[$cacheKey])) {
-            $ctx  = static::$relationContextCache[$cacheKey];
-            $type = $ctx['type'] ?? null;
-        } else {
-            $sampleQuery = $firstModel->$relation();
-            if (!($sampleQuery instanceof \MJ\WPORM\QueryBuilder)) {
-                foreach ($models as $m) { $m->_forceSetAttribute($alias, null); }
-                return;
-            }
-            $ctx  = $sampleQuery->getRelationContext();
-            $type = $ctx['type'] ?? null;
-            static::$relationContextCache[$cacheKey] = $ctx;
-        }
-        $fn   = strtoupper($function);
-
-        // ── hasOne / hasMany / hasOneOfMany ────────────────────────────
-        if ($type === 'hasOne' || $type === 'hasMany' || $type === 'hasOneOfMany') {
-            $foreignKey = $ctx['foreignKey'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query()
-                ->select(["$foreignKey as _wporm_agg_key", "$fn($column) as _wporm_agg_value"])
-                ->whereIn($foreignKey, $ids)
-                ->groupBy($foreignKey);
-            if ($constraint) $constraint($query);
-
-            $map = $this->fetchGroupedAggregates($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ── belongsTo ──────────────────────────────────────────────────
-        if ($type === 'belongsTo') {
-            $foreignKey = $ctx['foreignKey'];
-            $ownerKey   = $ctx['ownerKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_filter(
-                array_map(fn($m) => $m->$foreignKey, $models),
-                fn($id) => $id !== null
-            )));
-
-            if (empty($ids)) {
-                foreach ($models as $m) { $m->_forceSetAttribute($alias, null); }
-                return;
-            }
-
-            $query = $relClass::query()
-                ->select(["$ownerKey as _wporm_agg_key", "$fn($column) as _wporm_agg_value"])
-                ->whereIn($ownerKey, $ids)
-                ->groupBy($ownerKey);
-            if ($constraint) $constraint($query);
-
-            $map = $this->fetchGroupedAggregates($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$foreignKey));
-            }
-            return;
-        }
-
-        // ── belongsToMany ──────────────────────────────────────────────
-        if ($type === 'belongsToMany') {
-            $pivotTable      = $ctx['pivotTable'];
-            $foreignPivotKey = $ctx['foreignPivotKey'];
-            $relatedPivotKey = $ctx['relatedPivotKey'];
-            $localKey        = $ctx['localKey'];
-            $relatedTable    = $ctx['relatedTable'];
-            $relClass        = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $relatedInstance = new $relClass;
-            $relatedPK       = $relatedInstance->getPrimaryKey();
-
-            $query = $relClass::query()
-                ->select([
-                    "$pivotTable.$foreignPivotKey as _wporm_agg_key",
-                    "$fn($relatedTable.$column) as _wporm_agg_value",
-                ])
-                ->join($pivotTable, "$relatedTable.$relatedPK", '=', "$pivotTable.$relatedPivotKey")
-                ->whereIn("$pivotTable.$foreignPivotKey", $ids)
-                ->groupBy("$pivotTable.$foreignPivotKey");
-            if ($constraint) $constraint($query);
-
-            $map = $this->fetchGroupedAggregates($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ── hasManyThrough / hasOneThrough ─────────────────────────────
-        if ($type === 'hasManyThrough' || $type === 'hasOneThrough') {
-            $firstKey     = $ctx['firstKey'];
-            $secondKey    = $ctx['secondKey'];
-            $localKey     = $ctx['localKey'];
-            $relatedTable = $ctx['relatedTable'];
-            $throughTable = $ctx['throughTable'];
-            $throughPK    = $ctx['throughPK'];
-            $relClass     = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query()
-                ->select([
-                    "$throughTable.$firstKey as _wporm_agg_key",
-                    "$fn($relatedTable.$column) as _wporm_agg_value",
-                ])
-                ->join($throughTable, "$relatedTable.$secondKey", '=', "$throughTable.$throughPK")
-                ->whereIn("$throughTable.$firstKey", $ids)
-                ->groupBy("$throughTable.$firstKey");
-            if ($constraint) $constraint($query);
-
-            $map = $this->fetchGroupedAggregates($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ── morphOne / morphMany ───────────────────────────────────────
-        if ($type === 'morphOne' || $type === 'morphMany') {
-            $morphId    = $ctx['morphId'];
-            $morphType  = $ctx['morphType'];
-            $morphClass = $ctx['morphClass'];
-            $localKey   = $ctx['localKey'];
-            $relClass   = $ctx['related'];
-
-            $ids = array_values(array_unique(array_map(fn($m) => $m->$localKey, $models)));
-
-            $query = $relClass::query()
-                ->select(["$morphId as _wporm_agg_key", "$fn($column) as _wporm_agg_value"])
-                ->where($morphType, $morphClass)
-                ->whereIn($morphId, $ids)
-                ->groupBy($morphId);
-            if ($constraint) $constraint($query);
-
-            $map = $this->fetchGroupedAggregates($query);
-            foreach ($models as $m) {
-                $m->_forceSetAttribute($alias, $this->lookupRelation($map, $m->$localKey));
-            }
-            return;
-        }
-
-        // ── Unsupported (e.g. morphTo): default to null ────────────────
-        foreach ($models as $m) {
-            $m->_forceSetAttribute($alias, null);
-        }
-    }
-
-    /**
-     * Run a grouped "<key>, <AGG>()" query and return a [groupKeyValue => value] map.
-     */
-    protected function fetchGroupedAggregates(QueryBuilder $query): array {
-        $query->applySoftDeleteScope();
-        $sql = $query->buildSelectQuery();
-        $bindings = $query->getBindings();
-
-        if (!empty($bindings)) {
-            $rows = $this->executeWithLogging(
-                fn() => $this->wpdb->get_results($this->wpdb->prepare($sql, ...$bindings), OBJECT_K),
-                $sql,
-                $bindings
-            );
-        } else {
-            $rows = $this->executeWithLogging(
-                fn() => $this->wpdb->get_results($sql, OBJECT_K),
-                $sql
-            );
-        }
-
+        $default = $function === 'count' ? 0 : null;
         $map = [];
-        if ($rows) {
-            foreach ($rows as $key => $row) {
-                $map[$key] = $row->_wporm_agg_value === null ? null : (float) $row->_wporm_agg_value;
+        $parentKeys = [];
+        if (method_exists($this->model, $relation)) {
+            $query = $this->relationForBatch($relation);
+            if ($query->relationContext['type'] !== 'morphTo') {
+                [$parentKeys, $relatedKeys] = $query->relationKeys();
+                if ($query->constrainToParents($models, $parentKeys, $relatedKeys)) {
+                    if ($constraint) {
+                        $constraint($query);
+                    }
+                    $query->selects = [];
+                    $query->orders = [];
+                    $aliases = $query->selectMatchingKeys($relatedKeys);
+                    if ($column !== '*' && strpos($column, '.') === false) {
+                        $column = $query->table . '.' . $column;
+                    }
+                    $query->selectRaw(strtoupper($function) . '(' . Helpers::quoteIdentifier($column) . ') AS _wporm_value');
+                    $query->groupBy($relatedKeys);
+                    [$sql, $bindings] = $query->compileSelect();
+                    $rows = $query->executeWithLogging(
+                        fn() => $query->wpdb->get_results($query->prepareSql($sql, $bindings)), $sql, $bindings
+                    );
+                    foreach ($rows ?: [] as $row) {
+                        $value = $row->_wporm_value;
+                        $map[$this->tupleKey($row, $aliases)] = $function === 'count' ? (int) $value : ($value === null ? null : (float) $value);
+                    }
+                }
             }
         }
-        return $map;
+        foreach ($models as $parent) {
+            $parent->_forceSetAttribute($alias, $map[$this->tupleKey($parent, $parentKeys)] ?? $default);
+        }
     }
 
     // WHERE EXISTS / NOT EXISTS
     public function whereExists($callback) {
-        $sub = new self($this->model);
-        $callback($sub);
-        $sql = $sub->buildSelectQuery();
-        // Remove SELECT ... FROM ... to just the subquery
-        $sql = preg_replace('/^SELECT\s+(?:DISTINCT\s+|STRAIGHT_JOIN\s+|HIGH_PRIORITY\s+|SQL_CALC_FOUND_ROWS\s+|SQL_NO_CACHE\s+|SQL_BUFFER_RESULT\s+)*(.*?)\s+FROM\s/i', 'SELECT 1 FROM ', $sql, 1);
-        $this->wheres[] = "EXISTS ($sql)";
-        $this->bindings = array_merge($this->bindings, $sub->getBindings());
-        return $this;
+        return $this->addExists($callback, 'EXISTS');
     }
     public function orWhereExists($callback) {
-        $sub = new self($this->model);
-        $callback($sub);
-        $sql = $sub->buildSelectQuery();
-        $sql = preg_replace('/^SELECT\s+(?:DISTINCT\s+|STRAIGHT_JOIN\s+|HIGH_PRIORITY\s+|SQL_CALC_FOUND_ROWS\s+|SQL_NO_CACHE\s+|SQL_BUFFER_RESULT\s+)*(.*?)\s+FROM\s/i', 'SELECT 1 FROM ', $sql, 1);
-        $this->wheres[] = "OR EXISTS ($sql)";
-        $this->bindings = array_merge($this->bindings, $sub->getBindings());
-        return $this;
+        return $this->addExists($callback, 'OR EXISTS');
     }
     public function whereNotExists($callback) {
-        $sub = new self($this->model);
-        $callback($sub);
-        $sql = $sub->buildSelectQuery();
-        $sql = preg_replace('/^SELECT\s+(?:DISTINCT\s+|STRAIGHT_JOIN\s+|HIGH_PRIORITY\s+|SQL_CALC_FOUND_ROWS\s+|SQL_NO_CACHE\s+|SQL_BUFFER_RESULT\s+)*(.*?)\s+FROM\s/i', 'SELECT 1 FROM ', $sql, 1);
-        $this->wheres[] = "NOT EXISTS ($sql)";
-        $this->bindings = array_merge($this->bindings, $sub->getBindings());
-        return $this;
+        return $this->addExists($callback, 'NOT EXISTS');
     }
     public function orWhereNotExists($callback) {
-        $sub = new self($this->model);
+        return $this->addExists($callback, 'OR NOT EXISTS');
+    }
+
+    private function addExists($callback, string $operator) {
+        $sub = DB::table($this->table);
         $callback($sub);
-        $sql = $sub->buildSelectQuery();
-        $sql = preg_replace('/^SELECT\s+(?:DISTINCT\s+|STRAIGHT_JOIN\s+|HIGH_PRIORITY\s+|SQL_CALC_FOUND_ROWS\s+|SQL_NO_CACHE\s+|SQL_BUFFER_RESULT\s+)*(.*?)\s+FROM\s/i', 'SELECT 1 FROM ', $sql, 1);
-        $this->wheres[] = "OR NOT EXISTS ($sql)";
-        $this->bindings = array_merge($this->bindings, $sub->getBindings());
-        return $this;
+        [$sql, $bindings] = $sub->compileSelect();
+        return $this->whereRaw("$operator ($sql)", $bindings);
     }
 
     /**
@@ -4107,41 +2917,66 @@ class QueryBuilder {
      * Returns number of affected rows.
      */
     public function update($data, $value = null) {
-        $this->applySoftDeleteScope();
-        if ($this->fromSub !== null) {
-            throw new \RuntimeException('UPDATE is not supported on derived tables (fromSub). Use a real table name instead.');
-        }
-        if (!is_array($data)) {
-            // Single column, value
-            $data = [$data => $value];
-        }
-        if (empty($data)) {
+        $data = is_array($data) ? $data : [$data => $value];
+        if (!$data) {
             throw new \InvalidArgumentException('No data provided for update.');
         }
-        $set = [];
-        $bindings = [];
-        foreach ($data as $col => $val) {
-            $set[] = Helpers::quoteIdentifier($col) . ' = %s';
-            $bindings[] = $val;
+        return $this->writeUpdate($data);
+    }
+
+    private function writeUpdate(array $data, array $set = [], array $bindings = []) {
+        $query = $this->scopedQuery();
+        if ($query->model->getTimestamps()) {
+            $column = $query->model->getUpdatedAtColumn();
+            if ($column && !array_key_exists($column, $data)) {
+                $data[$column] = current_time('mysql');
+            }
         }
-        $sql = 'UPDATE ' . Helpers::quoteIdentifier($this->table) . ' SET ' . implode(', ', $set);
+        foreach ($data as $column => $value) {
+            $set[] = Helpers::quoteIdentifier($column) . ' = ' . ($value === null ? 'NULL' : '%s');
+            if ($value !== null) {
+                $bindings[] = is_bool($value) ? (int) $value : $value;
+            }
+        }
+        $sql = 'UPDATE ' . Helpers::quoteIdentifier($query->table) . $query->buildJoinClause() . ' SET ' . implode(', ', $set);
+        return $query->executeWrite($sql, array_merge($query->joinBindings(), $bindings));
+    }
+
+    private function requireWritableTable(): void {
+        if ($this->fromSub !== null) {
+            throw new \LogicException('This write requires a real table.');
+        }
+    }
+
+    private function executeWrite(string $sql, array $bindings) {
+        $this->requireWritableTable();
+        if ($this->offset || $this->groups || $this->havings || $this->unions
+            || ($this->joins && ($this->orders || $this->limit !== null))) {
+            throw new \LogicException('This combination of query constraints is unsupported for a write.');
+        }
         $where = $this->buildWhereClause();
-        if (!empty($where)) {
+        if ($where !== '') {
             $sql .= ' WHERE ' . $where;
         }
-        $allBindings = array_merge($bindings, $this->bindings);
-        if (!empty($allBindings)) {
-            return $this->executeWithLogging(
-                fn() => $this->wpdb->query($this->wpdb->prepare($sql, ...$allBindings)),
-                $sql,
-                $allBindings
-            );
-        } else {
-            return $this->executeWithLogging(
-                fn() => $this->wpdb->query($sql),
-                $sql
-            );
+        $sql .= $this->buildOrderClause();
+        if ($this->limit !== null) {
+            $sql .= ' LIMIT ' . $this->limit;
         }
+        $bindings = array_merge($bindings, $this->bindings, $this->getOrderByBindings());
+        return $this->executeWithLogging(
+            fn() => $this->wpdb->query($this->prepareSql($sql, $bindings)), $sql, $bindings
+        );
+    }
+
+    private function prepareSql(string $sql, array $bindings): string {
+        if (!$bindings) {
+            return $sql;
+        }
+        $prepared = $this->wpdb->prepare($sql, ...$bindings);
+        if ($prepared === null || $prepared === '') {
+            throw new \RuntimeException('Could not prepare the query with the supplied bindings.');
+        }
+        return $prepared;
     }
 
     /**
@@ -4204,41 +3039,37 @@ class QueryBuilder {
             }
         }
 
+        // Keep the original creation time on duplicate keys.
+        if ($update === null && $hasTimestamps) {
+            $uniqueBy[] = $createdAtColumn;
+        }
         // If update columns not specified, update all columns except the unique key columns
         if ($update === null) {
             $update = array_values(array_diff($columns, $uniqueBy));
         }
 
-        // Resolve table name with prefix
-        $tableName = method_exists($this->model, 'getTable') ? $this->model->getTable() : $this->table;
-
-        if (empty($update)) {
-            // Nothing to update on duplicate — use INSERT IGNORE
-            $placeholdersRow = '(' . implode(', ', array_fill(0, count($columns), '%s')) . ')';
-            $allPlaceholders = implode(', ', array_fill(0, count($values), $placeholdersRow));
-            $allValues = [];
-            foreach ($values as $row) {
-                foreach ($columns as $col) {
-                    $allValues[] = $row[$col] ?? null;
+        $this->requireWritableTable();
+        $tableName = Helpers::quoteIdentifier($this->table);
+        $bindings = [];
+        $tuples = [];
+        foreach ($values as $row) {
+            $tuple = [];
+            foreach ($columns as $column) {
+                $value = $row[$column];
+                $tuple[] = $value === null ? 'NULL' : '%s';
+                if ($value !== null) {
+                    $bindings[] = is_bool($value) ? (int) $value : $value;
                 }
             }
-            $sql = sprintf('INSERT IGNORE INTO %s (%s) VALUES %s', $tableName, implode(', ', array_map([Helpers::class, 'quoteIdentifier'], $columns)), $allPlaceholders);
-            return $this->executeWithLogging(
-                fn() => $this->wpdb->query($this->wpdb->prepare($sql, ...$allValues)),
-                $sql,
-                $allValues
-            );
+            $tuples[] = '(' . implode(', ', $tuple) . ')';
         }
-
-        // Build placeholders
-        $placeholdersRow = '(' . implode(', ', array_fill(0, count($columns), '%s')) . ')';
-        $allPlaceholders = implode(', ', array_fill(0, count($values), $placeholdersRow));
-
-        $allValues = [];
-        foreach ($values as $row) {
-            foreach ($columns as $col) {
-                $allValues[] = $row[$col] ?? null;
-            }
+        $quoted = array_map([Helpers::class, 'quoteIdentifier'], $columns);
+        $verb = $update ? 'INSERT' : 'INSERT IGNORE';
+        $sql = "$verb INTO $tableName (" . implode(', ', $quoted) . ') VALUES ' . implode(', ', $tuples);
+        if (!$update) {
+            return $this->executeWithLogging(
+                fn() => $this->wpdb->query($this->prepareSql($sql, $bindings)), $sql, $bindings
+            );
         }
 
         // Build ON DUPLICATE KEY UPDATE clause
@@ -4254,20 +3085,9 @@ class QueryBuilder {
             $updateParts[] = $quoted . ' = VALUES(' . $quoted . ')';
         }
 
-        $quotedColumns = array_map([Helpers::class, 'quoteIdentifier'], $columns);
-
-        $sql = sprintf(
-            'INSERT INTO %s (%s) VALUES %s ON DUPLICATE KEY UPDATE %s',
-            $tableName,
-            implode(', ', $quotedColumns),
-            $allPlaceholders,
-            implode(', ', $updateParts)
-        );
-
+        $sql .= ' ON DUPLICATE KEY UPDATE ' . implode(', ', $updateParts);
         return $this->executeWithLogging(
-            fn() => $this->wpdb->query($this->wpdb->prepare($sql, ...$allValues)),
-            $sql,
-            $allValues
+            fn() => $this->wpdb->query($this->prepareSql($sql, $bindings)), $sql, $bindings
         );
     }
 
@@ -4333,44 +3153,28 @@ class QueryBuilder {
         if (!is_array($_GET)) {
             return 1;
         }
-        $page = isset($_GET['page']) ? abs((int)$_GET['page']) : 1;
+        $page = isset($_GET['page']) ? (int) $_GET['page'] : 1;
         $page = max(1, $page);
         return min($page, $this->maxPage);
     }
 
     public function paginate($perPage = 15, $page = null) {
         $perPage = (int)$perPage;
+        if ($perPage < 1) {
+            throw new \InvalidArgumentException('Page size must be positive.');
+        }
         if ($page === null) {
             $page = $this->resolvePageFromRequest();
         }
         $page = max(1, min((int)$page, $this->maxPage));
 
-        // Save mutable state that count() / applySoftDeleteScope() may alter,
-        // then restore after the count query so get() applies the same scopes.
-        $savedWheres             = $this->wheres;
-        $savedBindings           = $this->bindings;
-        $savedSoftDeleteApplied  = $this->softDeleteScopeApplied;
-        $savedSelects            = $this->selects;
-        $savedLimit              = $this->limit;
-        $savedOffset             = $this->offset;
-
-        $this->selects = ['*'];
-        $total = $this->count();
-
-        // Restore wheres/bindings/softDelete flag so get() applies the
-        // soft-delete scope freshly (its guard flag is reset).
-        $this->wheres                = $savedWheres;
-        $this->bindings              = $savedBindings;
-        $this->softDeleteScopeApplied = $savedSoftDeleteApplied;
-        $this->selects               = $savedSelects;
-
-        $this->limit($perPage)->offset(($page - 1) * $perPage);
-        $results = $this->get();
-        $this->limit = $savedLimit;
-        $this->offset = $savedOffset;
-        $lastPage = (int) ceil($total / $perPage);
-        $from = $total ? (($page - 1) * $perPage) + 1 : 0;
-        $to = $from + count($results) - 1;
+        $query = clone $this;
+        $query->limit = $query->offset = null;
+        $total = $query->count();
+        $results = $query->limit($perPage)->offset(($page - 1) * $perPage)->get();
+        $lastPage = max(1, (int) ceil($total / $perPage));
+        $from = count($results) ? (($page - 1) * $perPage) + 1 : null;
+        $to = $from === null ? null : $from + count($results) - 1;
         return [
             'data' => $results,
             'total' => $total,
@@ -4394,16 +3198,15 @@ class QueryBuilder {
      */
     public function simplePaginate($perPage = 15, $page = null) {
         $perPage = (int)$perPage;
+        if ($perPage < 1) {
+            throw new \InvalidArgumentException('Page size must be positive.');
+        }
         if ($page === null) {
             $page = $this->resolvePageFromRequest();
         }
         $page = max(1, min((int)$page, $this->maxPage));
-        $savedLimit = $this->limit;
-        $savedOffset = $this->offset;
-        $this->limit($perPage + 1)->offset(($page - 1) * $perPage);
-        $results = $this->get();
-        $this->limit = $savedLimit;
-        $this->offset = $savedOffset;
+        $query = clone $this;
+        $results = $query->limit($perPage + 1)->offset(($page - 1) * $perPage)->get();
         $hasMore = count($results) > $perPage;
         $data = $hasMore ? $results->slice(0, $perPage) : $results;
         return [
@@ -4434,54 +3237,37 @@ class QueryBuilder {
      * @return bool false if the callback stopped iteration early, true otherwise
      */
     public function chunk($count, callable $callback) {
-        $count = max((int) $count, 1);
         $page = 1;
-
-        // Snapshot every piece of builder state this method touches so it can
-        // be restored no matter how the loop exits — normal completion, an
-        // early `return false` from the callback, or a thrown exception.
-        $originalLimit        = $this->limit;
-        $originalOffset       = $this->offset;
-        $originalSoftDelete   = $this->softDeleteScopeApplied;
-        $originalWheres       = $this->wheres;
-        $originalBindings     = $this->bindings;
-
-        // Apply the soft-delete scope once up-front so get() doesn't
-        // re-evaluate it on every iteration of the loop.
-        $this->applySoftDeleteScope();
-
-        try {
-            while (true) {
-                $this->limit($count)->offset(($page - 1) * $count);
-                $results = $this->get();
-
-                $numResults = count($results);
-                if ($numResults === 0) {
-                    break;
-                }
-
-                if ($callback($results, $page) === false) {
-                    return false;
-                }
-
-                if ($numResults < $count) {
-                    break;
-                }
-
-                $page++;
+        foreach ($this->pages(max(1, (int) $count)) as $results) {
+            if ($callback($results, $page++) === false) {
+                return false;
             }
+        }
+        return true;
+    }
 
-            return true;
-        } finally {
-            // Restore everything — including the wheres/bindings added by
-            // applySoftDeleteScope() — so the builder is never left with a
-            // stale LIMIT/OFFSET or a half-applied soft-delete scope (guard
-            // reset while its constraints still sit in $this->wheres).
-            $this->limit                    = $originalLimit;
-            $this->offset                   = $originalOffset;
-            $this->softDeleteScopeApplied   = $originalSoftDelete;
-            $this->wheres                   = $originalWheres;
-            $this->bindings                 = $originalBindings;
+    private function pages(int $size): \Generator {
+        $query = clone $this;
+        $remaining = $this->limit;
+        $offset = $this->offset ?? 0;
+        if (!$query->orders && $this->model instanceof Model) {
+            $query->orderBy($this->table . '.' . $this->model->getPrimaryKey());
+        }
+        while ($remaining === null || $remaining > 0) {
+            $limit = $remaining === null ? $size : min($remaining, $size);
+            $results = $query->limit($limit)->offset($offset)->get();
+            $count = count($results);
+            if (!$count) {
+                break;
+            }
+            yield $results;
+            if ($count < $limit) {
+                break;
+            }
+            $offset += $count;
+            if ($remaining !== null) {
+                $remaining -= $count;
+            }
         }
     }
 
@@ -4546,21 +3332,11 @@ class QueryBuilder {
      * @return \Generator<int, Model|object>
      */
     protected function lazyGenerator(int $chunkSize): \Generator {
-        // Keep pagination and soft-delete scope changes isolated from the
-        // builder being iterated and allow that builder to be reused safely.
-        $query = clone $this;
-        $page = 1;
-
-        do {
-            $query->limit($chunkSize)->offset(($page - 1) * $chunkSize);
-            $results = $query->get();
-
+        foreach ($this->pages($chunkSize) as $results) {
             foreach ($results as $result) {
                 yield $result;
             }
-
-            $page++;
-        } while (count($results) === $chunkSize);
+        }
     }
 
     /**
@@ -4618,344 +3394,52 @@ class QueryBuilder {
      * @param callable|null $constraint Additional WHERE constraints for the subquery
      */
     protected function applyRelationExistenceClause($existsMethod, $relation, $constraint = null) {
-        $model = $this->model;
-
-        if (!method_exists($model, $relation)) {
-            throw new \InvalidArgumentException(
-                "Relation '$relation' not defined on model " . get_class($model)
-            );
-        }
-
-        // Call on a *fresh* instance so no concrete attribute values pollute the subquery.
-        $relQuery = $model->$relation();
-
-        if (!($relQuery instanceof self)) {
-            throw new \InvalidArgumentException(
-                "Relation '$relation' must return a QueryBuilder"
-            );
-        }
-
-        $ctx  = $relQuery->getRelationContext();
-        $type = $ctx['type'] ?? null;
-
-        $outerTable = $this->table;
-
-        // ── belongsTo ────────────────────────────────────────────────────────
-        // EXISTS (SELECT 1 FROM related WHERE related.ownerKey = outer.foreignKey [AND ...])
-        if ($type === 'belongsTo') {
-            $foreignKey = $ctx['foreignKey'];
-            $ownerKey   = $ctx['ownerKey'];
-            $relatedTable = $relQuery->table;
-            $baseWhereCount = $ctx['baseWhereCount'] ?? 0;
-
-            $this->$existsMethod(function($q) use (
-                $relQuery, $relatedTable, $ownerKey, $foreignKey, $outerTable,
-                $baseWhereCount, $constraint
-            ) {
-                $q->from($relatedTable)
-                  ->whereColumn(
-                      array_map(fn($key) => "$relatedTable.$key", (array) $ownerKey),
-                      '=',
-                      array_map(fn($key) => "$outerTable.$key", (array) $foreignKey)
-                  );
-                // Append only the user-added wheres (beyond the base FK constraint)
-                foreach (array_slice($relQuery->wheres,   $baseWhereCount) as $w) {
-                    $q->wheres[] = $w;
-                }
-                foreach (array_slice($relQuery->bindings, $baseWhereCount) as $b) {
-                    $q->bindings[] = $b;
-                }
-                if ($constraint) $constraint($q);
-            });
-            return;
-        }
-
-        // ── hasOne / hasMany / hasOneOfMany ──────────────────────────────────
-        // EXISTS (SELECT 1 FROM related WHERE related.foreignKey = outer.localKey [AND ...])
-        if ($type === 'hasOne' || $type === 'hasMany' || $type === 'hasOneOfMany') {
-            $foreignKey = $ctx['foreignKey'];
-            $localKey   = $ctx['localKey'];
-            $relatedTable = $relQuery->table;
-
-            $this->$existsMethod(function($q) use (
-                $relQuery, $relatedTable, $foreignKey, $localKey, $outerTable, $constraint
-            ) {
-                $q->from($relatedTable)
-                  ->whereColumn(
-                      array_map(fn($key) => "$relatedTable.$key", (array) $foreignKey),
-                      '=',
-                      array_map(fn($key) => "$outerTable.$key", (array) $localKey)
-                  );
-                if ($constraint) $constraint($q);
-            });
-            return;
-        }
-
-        // ── belongsToMany ─────────────────────────────────────────────────────
-        // EXISTS (SELECT 1 FROM pivot WHERE pivot.foreignPivotKey = outer.localKey [AND ...])
-        if ($type === 'belongsToMany') {
-            $pivotTable      = $ctx['pivotTable'];
-            $foreignPivotKey = $ctx['foreignPivotKey'];
-            $localKey        = $ctx['localKey'];
-
-            $this->$existsMethod(function($q) use (
-                $pivotTable, $foreignPivotKey, $localKey, $outerTable, $constraint
-            ) {
-                $q->from($pivotTable)
-                  ->whereColumn("$pivotTable.$foreignPivotKey", '=', "$outerTable.$localKey");
-                if ($constraint) $constraint($q);
-            });
-            return;
-        }
-
-        // ── hasManyThrough / hasOneThrough ──────────────────────────────────
-        // EXISTS (SELECT 1 FROM related JOIN through ON related.secondKey = through.throughPK
-        //         WHERE through.firstKey = outer.localKey [AND ...])
-        if ($type === 'hasManyThrough' || $type === 'hasOneThrough') {
-            $firstKey     = $ctx['firstKey'];
-            $secondKey    = $ctx['secondKey'];
-            $localKey     = $ctx['localKey'];
-            $relatedTable = $ctx['relatedTable'];
-            $throughTable = $ctx['throughTable'];
-            $throughPK    = $ctx['throughPK'];
-
-            $this->$existsMethod(function($q) use (
-                $relatedTable, $throughTable, $throughPK,
-                $firstKey, $secondKey, $localKey, $outerTable, $constraint
-            ) {
-                $q->from($relatedTable)
-                  ->join($throughTable, "$relatedTable.$secondKey", '=', "$throughTable.$throughPK")
-                  ->whereColumn("$throughTable.$firstKey", '=', "$outerTable.$localKey");
-                if ($constraint) $constraint($q);
-            });
-            return;
-        }
-
-        // ── morphOne / morphMany ─────────────────────────────────────────────
-        // EXISTS (SELECT 1 FROM related WHERE related.morphId = outer.localKey
-        //         AND related.morphType = ownerMorphClass [AND ...])
-        if ($type === 'morphOne' || $type === 'morphMany') {
-            $morphId    = $ctx['morphId'];
-            $morphType  = $ctx['morphType'];
-            $morphClass = $ctx['morphClass'];
-            $localKey   = $ctx['localKey'];
-            $relatedTable = $relQuery->table;
-
-            $this->$existsMethod(function($q) use (
-                $relatedTable, $morphId, $morphType, $morphClass,
-                $localKey, $outerTable, $constraint
-            ) {
-                $q->from($relatedTable)
-                  ->whereColumn("$relatedTable.$morphId", '=', "$outerTable.$localKey")
-                  ->where("$relatedTable.$morphType", $morphClass);
-                if ($constraint) $constraint($q);
-            });
-            return;
-        }
-
-        // ── morphTo ──────────────────────────────────────────────────────────
-        // EXISTS (SELECT 1 FROM related WHERE related.ownerKey = outer.morphId)
-        // Like Eloquent, morphTo() existence filtering assumes the related
-        // class resolved from the *current* row context (a fresh model has
-        // no row data, so this only works meaningfully when called on a
-        // model instance that already carries a concrete type/id).
-        if ($type === 'morphTo') {
-            if (!empty($ctx['unresolved'])) {
-                // No concrete related class could be resolved — fail safe to "no match".
-                $this->wheres[] = ($existsMethod === 'orWhereExists' ? 'OR 0=1' : '0=1');
-                return;
-            }
-            $morphId  = $ctx['morphId'];
-            $ownerKey = $ctx['ownerKey'];
-            $relatedTable = $relQuery->table;
-
-            $this->$existsMethod(function($q) use (
-                $relatedTable, $ownerKey, $morphId, $outerTable, $constraint
-            ) {
-                $q->from($relatedTable)
-                  ->whereColumn("$relatedTable.$ownerKey", '=', "$outerTable.$morphId");
-                if ($constraint) $constraint($q);
-            });
-            return;
-        }
-
-        // ── Unknown relation type: fall back to passing through existing wheres ──
-        $this->$existsMethod(function($q) use ($relQuery, $constraint) {
-            foreach ($relQuery->wheres   as $w) { $q->wheres[]   = $w; }
-            foreach ($relQuery->bindings as $b) { $q->bindings[] = $b; }
-            if ($constraint) $constraint($q);
-        });
+        $query = $this->correlatedRelation($relation, $constraint);
+        $prefix = $existsMethod === 'orWhereExists' ? 'OR ' : '';
+        [$sql, $bindings] = $query->compileSelect();
+        $this->whereRaw($prefix . "EXISTS ($sql)", $bindings);
     }
 
-    /**
-     * Filter by existence of related records (Eloquent-style has).
-     *
-     * ->has('posts')           → at least 1 related record
-     * ->has('posts', '>=', 5) → at least 5 related records
-     * ->has('posts', '=', 2)  → exactly 2 related records
-     *
-     * Implemented as a WHERE (SELECT COUNT(*) FROM related WHERE ...) OPERATOR COUNT
-     * correlated subquery so the count constraint is correctly enforced.
-     */
+    private function correlatedRelation($relation, $constraint): self {
+        $query = $this->relationForBatch($relation);
+        if ($query->relationContext['type'] === 'morphTo') {
+            // A model query has no concrete morph target until the parent is hydrated.
+            return DB::table($this->table)->whereRaw('0=1');
+        }
+        if ($constraint) {
+            $constraint($query);
+        }
+        $query->orders = [];
+        $query->selects = [];
+        [$parentKeys, $relatedKeys] = $query->relationKeys();
+        if ($query->table === $this->table) {
+            // A derived table keeps the two sides of a self-relation unambiguous.
+            $aliases = $query->selectMatchingKeys($relatedKeys);
+            $query = DB::table($query, 'wporm_related');
+            $relatedKeys = array_map(fn($alias) => "wporm_related.$alias", $aliases);
+        }
+        $query->groupWhereSlice(0);
+        $parentKeys = array_map(fn($key) => $this->table . '.' . $key, $parentKeys);
+        $query->whereColumn($relatedKeys, '=', $parentKeys);
+        $query->selects = [['raw' => '1']];
+        return $query;
+    }
+
+    /** Filter parents by the number of matching related records. */
     public function has($relation, $operator = '>=', $count = 1) {
-        if (func_num_args() === 1) {
-            $operator = '>=';
-            $count    = 1;
-        } elseif (func_num_args() === 2) {
-            // has('posts', 5) → interpret second arg as $count
-            $count    = $operator;
+        if (func_num_args() === 2 && is_numeric($operator)) {
+            $count = $operator;
             $operator = '>=';
         }
-
         Helpers::validateOperator($operator);
-
-        $model = $this->model;
-        if (!method_exists($model, $relation)) {
-            throw new \InvalidArgumentException(
-                "Relation '$relation' not defined on model " . get_class($model)
-            );
+        if ($operator === '>=' && (int) $count === 1) {
+            return $this->whereHas($relation);
         }
-
-        // Build the correlated subquery for the count.
-        $relQuery = $model->$relation();
-        if (!($relQuery instanceof self)) {
-            throw new \InvalidArgumentException(
-                "Relation '$relation' must return a QueryBuilder"
-            );
-        }
-
-        $ctx  = $relQuery->getRelationContext();
-        $type = $ctx['type'] ?? null;
-
-        $outerTable = $this->table;
-
-        // ── hasOne / hasMany / hasOneOfMany ─────────────────────────────────
-        if ($type === 'hasOne' || $type === 'hasMany' || $type === 'hasOneOfMany') {
-            $foreignKey   = $ctx['foreignKey'];
-            $localKey     = $ctx['localKey'];
-            $relatedTable = $relQuery->table;
-
-            $sub = new self($this->model, false);
-            $sub->from($relatedTable)
-                ->select(["COUNT(*)"])
-                ->whereColumn(
-                    array_map(fn($key) => "$relatedTable.$key", (array) $foreignKey),
-                    '=',
-                    array_map(fn($key) => "$outerTable.$key", (array) $localKey)
-                );
-
-            $subSql = $sub->buildSelectQuery();
-            $this->wheres[]   = "($subSql) $operator %s";
-            $this->bindings[] = (int) $count;
-            return $this;
-        }
-
-        // ── belongsTo ────────────────────────────────────────────────────────
-        if ($type === 'belongsTo') {
-            $foreignKey   = $ctx['foreignKey'];
-            $ownerKey     = $ctx['ownerKey'];
-            $relatedTable = $relQuery->table;
-
-            $sub = new self($this->model, false);
-            $sub->from($relatedTable)
-                ->select(["COUNT(*)"])
-                ->whereColumn(
-                    array_map(fn($key) => "$relatedTable.$key", (array) $ownerKey),
-                    '=',
-                    array_map(fn($key) => "$outerTable.$key", (array) $foreignKey)
-                );
-
-            $subSql = $sub->buildSelectQuery();
-            $this->wheres[]   = "($subSql) $operator %s";
-            $this->bindings[] = (int) $count;
-            return $this;
-        }
-
-        // ── belongsToMany ─────────────────────────────────────────────────────
-        if ($type === 'belongsToMany') {
-            $pivotTable      = $ctx['pivotTable'];
-            $foreignPivotKey = $ctx['foreignPivotKey'];
-            $localKey        = $ctx['localKey'];
-
-            $sub = new self($this->model, false);
-            $sub->from($pivotTable)
-                ->select(["COUNT(*)"])
-                ->whereColumn("$pivotTable.$foreignPivotKey", '=', "$outerTable.$localKey");
-
-            $subSql = $sub->buildSelectQuery();
-            $this->wheres[]   = "($subSql) $operator %s";
-            $this->bindings[] = (int) $count;
-            return $this;
-        }
-
-        // ── hasManyThrough / hasOneThrough ──────────────────────────────────
-        if ($type === 'hasManyThrough' || $type === 'hasOneThrough') {
-            $firstKey     = $ctx['firstKey'];
-            $secondKey    = $ctx['secondKey'];
-            $localKey     = $ctx['localKey'];
-            $relatedTable = $ctx['relatedTable'];
-            $throughTable = $ctx['throughTable'];
-            $throughPK    = $ctx['throughPK'];
-
-            $sub = new self($this->model, false);
-            $sub->from($relatedTable)
-                ->select(["COUNT(*)"])
-                ->join($throughTable, "$relatedTable.$secondKey", '=', "$throughTable.$throughPK")
-                ->whereColumn("$throughTable.$firstKey", '=', "$outerTable.$localKey");
-
-            $subSql = $sub->buildSelectQuery();
-            $this->wheres[]   = "($subSql) $operator %s";
-            $this->bindings[] = (int) $count;
-            return $this;
-        }
-
-        // ── morphOne / morphMany ─────────────────────────────────────────────
-        if ($type === 'morphOne' || $type === 'morphMany') {
-            $morphId    = $ctx['morphId'];
-            $morphType  = $ctx['morphType'];
-            $morphClass = $ctx['morphClass'];
-            $localKey   = $ctx['localKey'];
-            $relatedTable = $relQuery->table;
-
-            $sub = new self($this->model, false);
-            $sub->from($relatedTable)
-                ->select(["COUNT(*)"])
-                ->whereColumn("$relatedTable.$morphId", '=', "$outerTable.$localKey")
-                ->where($morphType, $morphClass);
-
-            $subSql = $sub->buildSelectQuery();
-            $this->wheres[] = "($subSql) $operator %s";
-            // $sub->bindings already holds the single binding contributed by
-            // ->where($morphType, $morphClass) inside the parenthesized
-            // subquery — it must precede the outer $count binding so
-            // wpdb->prepare() substitutes placeholders left-to-right correctly.
-            $this->bindings = array_merge($this->bindings, $sub->bindings, [(int) $count]);
-            return $this;
-        }
-
-        // ── morphTo ──────────────────────────────────────────────────────────
-        if ($type === 'morphTo') {
-            if (!empty($ctx['unresolved'])) {
-                $this->wheres[] = '0=1';
-                return $this;
-            }
-            $morphId  = $ctx['morphId'];
-            $ownerKey = $ctx['ownerKey'];
-            $relatedTable = $relQuery->table;
-
-            $sub = new self($this->model, false);
-            $sub->from($relatedTable)
-                ->select(["COUNT(*)"])
-                ->whereColumn("$relatedTable.$ownerKey", '=', "$outerTable.$morphId");
-
-            $subSql = $sub->buildSelectQuery();
-            $this->wheres[]   = "($subSql) $operator %s";
-            $this->bindings[] = (int) $count;
-            return $this;
-        }
-
-        // ── Fallback: delegate to whereHas (existence only, count ignored) ───
-        return $this->whereHas($relation);
+        $query = $this->correlatedRelation($relation, null);
+        $query->selects = ['COUNT(*)'];
+        [$sql, $bindings] = $query->compileSelect();
+        $bindings[] = (int) $count;
+        return $this->whereRaw("($sql) $operator %d", $bindings);
     }
 
     /**
@@ -5073,28 +3557,19 @@ class QueryBuilder {
      * @return mixed The scalar result, or null if no rows matched.
      */
     protected function aggregate($function, $column) {
-        $this->applySoftDeleteScope();
-
-        $quotedColumn = $column === '*' ? '*' : Helpers::quoteIdentifier($column);
-
-        if (!empty($this->unions)) {
-            // Aggregating over a unioned query means aggregating over the
-            // *combined* result set (Eloquent's behavior), so wrap the full
-            // unioned SELECT as a derived table rather than aggregating only
-            // the base query's rows.
-            $innerSql = $this->buildUnionWrappedSubquery();
-            $sql = "SELECT $function($quotedColumn) as aggregate FROM ($innerSql) AS wporm_union_aggregate";
-            $bindings = $this->getUnionWrappedBindings();
+        $query = $this->scopedQuery();
+        $quotedColumn = Helpers::quoteIdentifier($column);
+        if ($query->unions) {
+            $quotedColumn = Helpers::quoteIdentifier($this->resultColumnName($column));
+            $sql = "SELECT $function($quotedColumn) AS aggregate FROM (" . $query->buildSelectQuery() . ') AS wporm_union';
         } else {
-            $selects = $this->selects;
-            $this->selects = ["$function($quotedColumn) as aggregate"];
-
-            $sql = $this->buildSelectQuery();
-            $bindings = $this->getBindings();
-
-            // Restore selects so the builder remains reusable.
-            $this->selects = $selects;
+            $query->selects = [['raw' => "$function($quotedColumn) AS aggregate"]];
+            if (!$query->groups) {
+                $query->orders = [];
+            }
+            $sql = $query->buildSelectQuery();
         }
+        $bindings = $query->compiledBindings();
 
         if (!empty($bindings)) {
             $result = $this->executeWithLogging(
@@ -5172,7 +3647,7 @@ class QueryBuilder {
      * @return mixed|null
      */
     public function value($column) {
-        $row = $this->select([$column])->first();
+        $row = (clone $this)->select([$column])->first();
         if ($row === null) {
             return null;
         }
@@ -5189,69 +3664,37 @@ class QueryBuilder {
      * @return array
      */
     public function pluck($column, $key = null) {
-        $this->applySoftDeleteScope();
-
-        $columns = $key !== null ? [$column, $key] : [$column];
-
-        if (!empty($this->unions)) {
-            // Swapping just the outer query's SELECT list to $columns would
-            // create a column-count mismatch against each union branch's
-            // own (unmodified) SELECT list, which MySQL rejects. Wrap the
-            // whole combined query as a derived table and select only the
-            // requested column(s) from that, so pluck() reflects values
-            // from the *combined* result set, matching get()/first().
-            //
-            // The derived table only exposes flattened result columns (no
-            // table qualifiers survive a UNION), so reference each column
-            // by its resolved result name rather than the raw $column/$key
-            // (which may be table-qualified or carry its own "AS alias").
-            $innerSql = $this->buildUnionWrappedSubquery();
-            $resultNames = array_map([$this, 'resultColumnName'], $columns);
-            $quotedColumns = array_map([Helpers::class, 'quoteIdentifier'], array_unique($resultNames));
-            $sql = "SELECT " . implode(', ', $quotedColumns) . " FROM ($innerSql) AS wporm_union_pluck";
-            $bindings = $this->getUnionWrappedBindings();
+        $query = $this->scopedQuery();
+        $columns = $key === null || $key === $column ? [$column] : [$column, $key];
+        if ($query->unions) {
+            $names = array_map([$this, 'resultColumnName'], $columns);
+            $quoted = array_map([Helpers::class, 'quoteIdentifier'], array_unique($names));
+            $sql = 'SELECT ' . implode(', ', $quoted) . ' FROM (' . $query->buildSelectQuery() . ') AS wporm_union';
         } else {
-            $selects = $this->selects;
-            $this->selects = $columns;
-
-            $sql = $this->buildSelectQuery();
-            $bindings = $this->getBindings();
-
-            $this->selects = $selects;
+            $query->selects = $columns;
+            $sql = $query->buildSelectQuery();
         }
+        $bindings = $query->compiledBindings();
 
-        if ($this->debug) {
-            error_log('[WPORM][pluck] SQL: ' . $sql);
-            error_log('[WPORM][pluck] Bindings: ' . print_r($bindings, true));
-        }
-
-        if (!empty($bindings)) {
-            $rows = $this->executeWithLogging(
-                fn() => $this->wpdb->get_results($this->wpdb->prepare($sql, ...$bindings), ARRAY_A),
-                $sql,
-                $bindings
-            );
-        } else {
-            $rows = $this->executeWithLogging(
-                fn() => $this->wpdb->get_results($sql, ARRAY_A),
-                $sql
-            );
-        }
+        // wpdb already buffers row objects. ARRAY_A would copy every row before extraction.
+        $rows = $this->executeWithLogging(
+            fn() => $this->wpdb->get_results($bindings ? $this->wpdb->prepare($sql, ...$bindings) : $sql),
+            $sql,
+            $bindings
+        );
 
         if (!$rows) {
             return [];
         }
 
-        // Resolve the actual result column names, since quoteIdentifier()/aliasing
-        // may differ from the raw column name passed in (e.g. 'table.col').
         $columnKey = $this->resultColumnName($column);
         $keyKey = $key !== null ? $this->resultColumnName($key) : null;
 
         $results = [];
         foreach ($rows as $row) {
-            $value = $row[$columnKey] ?? null;
+            $value = $row->$columnKey ?? null;
             if ($keyKey !== null) {
-                $results[$row[$keyKey] ?? ''] = $value;
+                $results[$row->$keyKey ?? ''] = $value;
             } else {
                 $results[] = $value;
             }
@@ -5260,8 +3703,7 @@ class QueryBuilder {
     }
 
     /**
-     * Resolve the array key a given select expression will appear under in
-     * a $wpdb ARRAY_A result row (handles "table.column" and "col AS alias").
+     * Resolve a result field name, including a qualified column or an AS alias.
      * @param string $column
      * @return string
      */
@@ -5282,56 +3724,11 @@ class QueryBuilder {
      * @return bool
      */
     public function exists() {
-        $this->applySoftDeleteScope();
-
-        if (!empty($this->unions)) {
-            // Swapping just the outer query's SELECT list to a constant
-            // would create a column-count mismatch against each union
-            // branch's own (unmodified) SELECT list, which MySQL rejects.
-            // Wrap the whole combined query as a derived table instead, so
-            // the column counts inside the UNION stay consistent and we
-            // only need a single row to exist anywhere in the combined set.
-            $innerSql = $this->buildUnionWrappedSubquery();
-            $sql = "SELECT 1 as exists_flag FROM ($innerSql) AS wporm_union_exists LIMIT 1";
-            $bindings = $this->getUnionWrappedBindings();
-        } else {
-            $selects = $this->selects;
-            $originalLimit = $this->limit;
-            $this->selects = ['1 as exists_flag'];
-
-            // We only need to know whether at least one row matches.
-            $this->limit(1);
-            $sql = $this->buildSelectQuery();
-            $bindings = $this->getBindings();
-
-            // Restore selects AND limit so the builder remains fully
-            // reusable afterward — mirrors the save/restore pattern
-            // aggregate()/value()/pluck() already use for $this->selects.
-            // Without this, exists() would permanently pin the builder's
-            // LIMIT to 1 for any later get()/count()/paginate() call.
-            $this->selects = $selects;
-            $this->limit = $originalLimit;
-        }
-
-        if ($this->debug) {
-            error_log('[WPORM][exists] SQL: ' . $sql);
-            error_log('[WPORM][exists] Bindings: ' . print_r($bindings, true));
-        }
-
-        if (!empty($bindings)) {
-            $result = $this->executeWithLogging(
-                fn() => $this->wpdb->get_var($this->wpdb->prepare($sql, ...$bindings)),
-                $sql,
-                $bindings
-            );
-        } else {
-            $result = $this->executeWithLogging(
-                fn() => $this->wpdb->get_var($sql),
-                $sql
-            );
-        }
-
-        return $result !== null;
+        [$inner, $bindings] = $this->compileSelect();
+        $sql = "SELECT EXISTS($inner)";
+        return (bool) $this->executeWithLogging(
+            fn() => $this->wpdb->get_var($this->prepareSql($sql, $bindings)), $sql, $bindings
+        );
     }
 
     /**
@@ -5387,44 +3784,10 @@ class QueryBuilder {
      * @return int|false
      */
     protected function incrementOrDecrement($column, $amount, array $extra, $sign) {
-        $quotedColumn = Helpers::quoteIdentifier($column);
-        $set = ["$quotedColumn = $quotedColumn $sign %s"];
-        $bindings = [$amount];
-
-        // Auto-touch updated_at if the model supports timestamps, unless the
-        // caller already provided a value for it via $extra.
-        $updatedAtColumn = $this->model->getUpdatedAtColumn();
-        if ($this->model->getTimestamps() && $updatedAtColumn && !array_key_exists($updatedAtColumn, $extra)) {
-            $extra[$updatedAtColumn] = current_time('mysql');
+        if (!is_numeric($amount)) {
+            throw new \InvalidArgumentException('The increment or decrement amount must be numeric.');
         }
-
-        foreach ($extra as $col => $val) {
-            $set[] = Helpers::quoteIdentifier($col) . ' = %s';
-            $bindings[] = $val;
-        }
-
-        $sql = 'UPDATE ' . Helpers::quoteIdentifier($this->table) . ' SET ' . implode(', ', $set);
-        $where = $this->buildWhereClause();
-        if (!empty($where)) {
-            $sql .= ' WHERE ' . $where;
-        }
-        $allBindings = array_merge($bindings, $this->bindings);
-
-        if ($this->debug) {
-            error_log('[WPORM][incrementOrDecrement] SQL: ' . $sql);
-            error_log('[WPORM][incrementOrDecrement] Bindings: ' . print_r($allBindings, true));
-        }
-
-        if (!empty($allBindings)) {
-            return $this->executeWithLogging(
-                fn() => $this->wpdb->query($this->wpdb->prepare($sql, ...$allBindings)),
-                $sql,
-                $allBindings
-            );
-        }
-        return $this->executeWithLogging(
-            fn() => $this->wpdb->query($sql),
-            $sql
-        );
+        $quoted = Helpers::quoteIdentifier($column);
+        return $this->writeUpdate($extra, ["$quoted = $quoted $sign %s"], [$amount]);
     }
 }

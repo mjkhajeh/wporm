@@ -152,10 +152,10 @@ class EventDispatcher
     }
 
     /**
-     * Convert a fully-qualified event class name to the lowercase short name
+     * Convert a fully-qualified event class name to the lower-camel-case short name
      * used as keys in $dispatchesEvents, e.g.:
      *   MJ\WPORM\Events\Creating  →  'creating'
-     *   App\Events\OrderShipped   →  'ordershipped'   (user-defined)
+     *   App\Events\OrderShipped   →  'orderShipped'   (user-defined)
      *
      * @param string $eventClass
      * @return string
@@ -163,6 +163,6 @@ class EventDispatcher
     protected static function shortName(string $eventClass): string
     {
         $parts = explode('\\', $eventClass);
-        return strtolower(end($parts));
+        return lcfirst(end($parts));
     }
 }

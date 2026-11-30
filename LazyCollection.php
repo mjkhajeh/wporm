@@ -460,8 +460,11 @@ class LazyCollection implements \IteratorAggregate, \Countable {
         $sum = 0;
         $count = 0;
         foreach ($this as $item) {
-            $sum += $this->valueFor($item, $key);
-            $count++;
+            $value = $this->valueFor($item, $key);
+            if ($value !== null) {
+                $sum += $value;
+                $count++;
+            }
         }
         return $count ? $sum / $count : null;
     }
@@ -485,7 +488,7 @@ class LazyCollection implements \IteratorAggregate, \Countable {
         $minimum = null;
         foreach ($this as $item) {
             $value = $this->valueFor($item, $key);
-            if (!$found || $value < $minimum) {
+            if ($value !== null && (!$found || $value < $minimum)) {
                 $minimum = $value;
                 $found = true;
             }
@@ -503,7 +506,7 @@ class LazyCollection implements \IteratorAggregate, \Countable {
         $maximum = null;
         foreach ($this as $item) {
             $value = $this->valueFor($item, $key);
-            if (!$found || $value > $maximum) {
+            if ($value !== null && (!$found || $value > $maximum)) {
                 $maximum = $value;
                 $found = true;
             }
@@ -614,7 +617,7 @@ class LazyCollection implements \IteratorAggregate, \Countable {
         foreach ($this as $key => $item) {
             $result[Helpers::arrayKey($key)] = is_object($item) && method_exists($item, 'toArray')
                 ? $item->toArray()
-                : (is_array($item) ? $item : (array) $item);
+                : (is_object($item) ? (array) $item : $item);
         }
         return $result;
     }

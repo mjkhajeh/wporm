@@ -58,7 +58,7 @@ class DB {
             public function getUpdatedAtColumn() { return $this->updatedAtColumn; }
         };
 
-        if ($table instanceof \Closure || $table instanceof QueryBuilder) {
+        if ($table instanceof \Closure || $table instanceof QueryBuilder || $alias !== null) {
             if ($alias === null) {
                 throw new \InvalidArgumentException(
                     'DB::table() requires a string $alias as second argument when a Closure or QueryBuilder is passed as $table.'

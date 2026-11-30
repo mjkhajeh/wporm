@@ -120,7 +120,6 @@ abstract class Model implements \ArrayAccess {
 	// Caches
 	protected static $tableChecked = [];
 	protected static $queryModelInstances = [];
-	protected static $tableNameCache = [];
 	protected static $accessorCache = [];
 
     /**
@@ -305,6 +304,9 @@ abstract class Model implements \ArrayAccess {
     public function getDeletedAtAttribute() {
         $column = $this->deletedAtColumn;
         $value = $this->attributes[$column] ?? null;
+        if ($this->softDeletes && $this->softDeleteType === 'boolean') {
+            return $value === null ? null : (bool) $value;
+        }
         if ($value) {
             try {
                 return new \DateTime($value);
@@ -322,6 +324,10 @@ abstract class Model implements \ArrayAccess {
      */
     public function setDeletedAtAttribute($value) {
         $column = $this->deletedAtColumn;
+        if ($this->softDeletes && $this->softDeleteType === 'boolean') {
+            $this->attributes[$column] = $value === null ? null : (int) (bool) $value;
+            return;
+        }
         if ($value instanceof \DateTimeInterface) {
             $this->attributes[$column] = $value->format('Y-m-d H:i:s');
         } elseif (is_numeric($value)) {
@@ -382,11 +388,7 @@ abstract class Model implements \ArrayAccess {
 	 */
 	public static function applyGlobalScopes(QueryBuilder $query) {
 		foreach (static::getGlobalScopes() as $scope) {
-			if ($scope instanceof \MJ\WPORM\Scopes\ScopeInterface) {
-				$scope->apply($query, new static);
-			} elseif (is_callable($scope)) {
-				$scope($query);
-			}
+			$query->applyScope($scope);
 		}
 		return $query;
 	}
@@ -399,13 +401,14 @@ abstract class Model implements \ArrayAccess {
 
 	/**
 	 * Ensure the model's table exists in the database. Runs Blueprint +
-	 * createTableIfNotExists exactly once per model class, cached in
+	 * createTableIfNotExists once per model class and site prefix, cached in
 	 * $tableChecked so subsequent instantiations skip all schema work.
 	 *
 	 * @return void
 	 */
 	protected static function ensureTableExists() {
-		$class = static::class;
+		global $wpdb;
+		$class = static::class . '|' . $wpdb->prefix;
 		if (isset(static::$tableChecked[$class])) {
 			return;
 		}
@@ -413,19 +416,15 @@ abstract class Model implements \ArrayAccess {
 		// recursion: new static → __construct → ensureTableExists.
 		static::$tableChecked[$class] = true;
 
-		// Resolve the table name statically without creating a model instance.
-		// This avoids the unnecessary new static call that previously created
-		// an incomplete instance just to derive the table name.
-		$table = static::resolveTableName();
-		global $wpdb;
-		$blueprint = new Blueprint($table, false, $wpdb);
-
-		// Call up() on a temporary instance to populate the Blueprint.
-		// This is necessary because up() is an instance method that subclasses
-		// override to define their schema.
-		$instance = new static;
-		$instance->up($blueprint);
-		$instance->createTableIfNotExists($blueprint);
+		try {
+			$instance = new static;
+			$blueprint = new Blueprint(static::resolveTableName(), false, $wpdb);
+			$instance->up($blueprint);
+			$instance->createTableIfNotExists($blueprint);
+		} catch (\Throwable $e) {
+			unset(static::$tableChecked[$class]);
+			throw $e;
+		}
 	}
 
 	/**
@@ -477,6 +476,8 @@ abstract class Model implements \ArrayAccess {
 		$class = static::class;
 		if (!isset(static::$queryModelInstances[$class])) {
 			static::$queryModelInstances[$class] = new static;
+		} else {
+			static::ensureTableExists();
 		}
 		return static::$queryModelInstances[$class];
 	}
@@ -505,10 +506,9 @@ abstract class Model implements \ArrayAccess {
 			return;
 		}
 
-		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
-
 		$table = $this->getTable();
 		if ($wpdb->get_var($wpdb->prepare("SHOW TABLES LIKE %s", $wpdb->esc_like($table))) !== $table) {
+			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 			$charsetCollate = $wpdb->get_charset_collate();
 
 			$sql = "CREATE TABLE {$table} (
@@ -517,7 +517,7 @@ abstract class Model implements \ArrayAccess {
 
 			dbDelta($sql);
 			if (!empty($wpdb->last_error)) {
-				error_log($wpdb->last_error);
+				throw new \RuntimeException('Failed to create model table ' . $table . ': ' . $wpdb->last_error);
 			}
 		}
 	}
@@ -587,50 +587,37 @@ abstract class Model implements \ArrayAccess {
 	 * @return mixed
 	 */
 	public function getAttribute($key) {
-        // Eager loaded relations: always return the cached value (even null means "loaded but empty")
-        if (array_key_exists($key, $this->_eagerLoaded)) {
-            return $this->_eagerLoaded[$key];
-        }
-
 		$class = static::class;
-
-		// Check cached accessor (get*Attribute method)
-		if (isset(static::$accessorCache[$class][$key])) {
-			return $this->{static::$accessorCache[$class][$key]}();
-		}
-		$method = 'get' . Helpers::convert_to_pascal_case($key) . 'Attribute';
-		if (method_exists($this, $method)) {
-			if (!isset(static::$accessorCache[$class])) {
-				static::$accessorCache[$class] = [];
+		if (!isset(static::$accessorCache[$class][$key])) {
+			$method = 'get' . Helpers::convert_to_pascal_case($key) . 'Attribute';
+			if (method_exists($this, $method)) {
+				static::$accessorCache[$class][$key] = $method;
 			}
-			static::$accessorCache[$class][$key] = $method;
-			return $this->$method();
 		}
-
-		if (method_exists($this, $key)) {
-			$result = $this->$key();
-			// If the relationship method returns a QueryBuilder, resolve it based on context
-			if ($result instanceof \MJ\WPORM\QueryBuilder) {
-                $context = $result->getRelationContext();
-                $type = $context['type'] ?? null;
-                // Single-result relations
-                if ($type === 'belongsTo' || $type === 'hasOne' || $type === 'hasOneThrough' || $type === 'hasOneOfMany' || $type === 'morphOne' || $type === 'morphTo') {
-                    return $result->first();
-                }
-                // Collection relations (hasMany, belongsToMany, hasManyThrough, morphMany)
-				return $result->get();
-			}
-			return $result;
+		$accessor = static::$accessorCache[$class][$key] ?? null;
+		if ($accessor) {
+			return $this->$accessor($this->attributes[$key] ?? null);
 		}
-		// Fix: Use array_key_exists to allow empty values (like 0) to be returned
 		if (array_key_exists($key, $this->attributes)) {
-			$value = $this->castGet($key, $this->attributes[$key]);
-			return $value;
+			return $this->castGet($key, $this->attributes[$key]);
+		}
+		if (array_key_exists($key, $this->_eagerLoaded)) {
+			return $this->_eagerLoaded[$key];
 		}
 		if (property_exists($this, $key)) {
-			return $this->{$key};
+			return $this->$key;
 		}
-		return null;
+		if (!method_exists($this, $key) || method_exists(self::class, $key)) {
+			return null;
+		}
+
+		$result = $this->$key();
+		if ($result instanceof QueryBuilder) {
+			$type = $result->getRelationContext()['type'] ?? null;
+			$single = in_array($type, ['belongsTo', 'hasOne', 'hasOneThrough', 'hasOneOfMany', 'morphOne', 'morphTo'], true);
+			return $this->_eagerLoaded[$key] = $single ? $result->first() : $result->get();
+		}
+		return $result;
 	}
 
 	public function __set($key, $value) {
@@ -646,17 +633,7 @@ abstract class Model implements \ArrayAccess {
 	}
 
 	public function __isset($key) {
-		if (isset($this->_eagerLoaded[$key])) {
-			return true;
-		}
-		if (isset($this->attributes[$key])) {
-			return true;
-		}
-		$method = 'get' . Helpers::convert_to_pascal_case($key) . 'Attribute';
-		if (method_exists($this, $method)) {
-			return true;
-		}
-		return property_exists($this, $key);
+		return $this->getAttribute($key) !== null;
 	}
 
 	public function __unset($key) {
@@ -688,12 +665,18 @@ abstract class Model implements \ArrayAccess {
 	}
 
 	public function __call($method, $parameters) {
+		if ($method === 'update') {
+			return $this->exists && $this->fill($parameters[0] ?? [])->save();
+		}
         // Handle dynamic scopes: scopeXyz() — cheap check before building a query
         if (strpos($method, 'scope') === 0 && method_exists($this, $method)) {
+            if (isset($parameters[0]) && $parameters[0] instanceof QueryBuilder) {
+                return $this->$method(...$parameters);
+            }
             return $this->scope(substr($method, 5), ...$parameters);
         }
         // Proxy query builder methods and dynamic wheres for fluent API
-        if (method_exists(\MJ\WPORM\QueryBuilder::class, $method) || strpos($method, 'where') === 0) {
+        if (method_exists(\MJ\WPORM\QueryBuilder::class, $method) || method_exists($this, 'scope' . ucfirst($method)) || strpos($method, 'where') === 0) {
             $query = static::query();
             return $query->$method(...$parameters);
         }
@@ -743,7 +726,7 @@ abstract class Model implements \ArrayAccess {
 	}
 
 	protected function castGet($key, $value) {
-    if (!isset($this->casts[$key])) return $value;
+    if ($value === null || !isset($this->casts[$key])) return $value;
     $cast = $this->casts[$key];
     // Only instantiate if not a built-in type
     switch ($cast) {
@@ -757,24 +740,17 @@ abstract class Model implements \ArrayAccess {
         case 'boolean':
             return (bool) $value;
         case 'array':
-            if (empty($value)) return [];
+        case 'json':
+            if ($value === '') return null;
             if (is_array($value)) return $value;
             $decoded = json_decode($value, true);
             if (json_last_error() !== JSON_ERROR_NONE) {
                 error_log('WPORM cast error [' . static::class . '.' . $key . ']: ' . json_last_error_msg());
-                return [];
-            }
-            return $decoded;
-        case 'json':
-            if (empty($value)) return [];
-            $decoded = json_decode($value, true);
-            if (json_last_error() !== JSON_ERROR_NONE) {
-                error_log('WPORM cast error [' . static::class . '.' . $key . ']: ' . json_last_error_msg());
-                return [];
+                return null;
             }
             return $decoded;
         case 'datetime':
-            if (empty($value)) return null;
+            if ($value === '') return null;
             if ($value instanceof \DateTime) return $value;
             if ($value instanceof \DateTimeImmutable) return \DateTime::createFromImmutable($value);
             if (is_numeric($value)) return (new \DateTime())->setTimestamp((int) $value);
@@ -787,7 +763,7 @@ abstract class Model implements \ArrayAccess {
             }
             return null;
         case 'timestamp':
-            if (empty($value)) return null;
+            if ($value === '') return null;
             if ($value instanceof \DateTime) return $value;
             if ($value instanceof \DateTimeImmutable) return \DateTime::createFromImmutable($value);
             if (is_numeric($value)) return (new \DateTime())->setTimestamp((int) $value);
@@ -818,7 +794,7 @@ abstract class Model implements \ArrayAccess {
 }
 
 protected function castSet($key, $value) {
-    if (!isset($this->casts[$key])) return $value;
+    if ($value === null || !isset($this->casts[$key])) return $value;
     $cast = $this->casts[$key];
     // Only instantiate if not a built-in type
     switch ($cast) {
@@ -830,11 +806,10 @@ protected function castSet($key, $value) {
             return (float) $value;
         case 'bool':
         case 'boolean':
-            return (bool) $value;
+            return (int) (bool) $value;
         case 'array':
         case 'json':
-            if (empty($value)) return '[]';
-            return json_encode($value);
+            return json_encode($value, JSON_THROW_ON_ERROR);
         case 'datetime':
             if ($value instanceof \DateTime) {
                 return $value->format('Y-m-d H:i:s');
@@ -1076,9 +1051,8 @@ protected function castSet($key, $value) {
 		$ids = is_array($ids) ? $ids : [$ids];
 		$deleted = 0;
 
-		foreach ($ids as $id) {
-			$instance = static::find($id);
-			if ($instance && $instance->delete()) {
+		foreach (static::find($ids) as $instance) {
+			if ($instance->delete()) {
 				$deleted++;
 			}
 		}
@@ -1118,14 +1092,10 @@ protected function castSet($key, $value) {
 	 * @return static
 	 */
 	public static function updateOrCreate(array $attributes, array $values = [], $applyGlobalScopes = true) {
-		$instance = static::query($applyGlobalScopes)->where($attributes)->first();
-		if ($instance) {
-			$instance->fill($values);
-			$instance->save();
-			return $instance;
+		$instance = static::firstOrCreate($attributes, $values, $applyGlobalScopes);
+		if ($instance->exists && !$instance->wasRecentlyCreated) {
+			$instance->fill($values)->save();
 		}
-		$instance = new static(array_merge($attributes, $values));
-		$instance->save();
 		return $instance;
 	}
 
@@ -1143,7 +1113,11 @@ protected function castSet($key, $value) {
 			return $instance;
 		}
 		$instance = new static(array_merge($attributes, $values));
-		$instance->save();
+		global $wpdb;
+		if (!$instance->save() && stripos((string) $wpdb->last_error, 'Duplicate entry') !== false) {
+			// A concurrent insert may have won the unique-key race.
+			return static::query($applyGlobalScopes)->where($attributes)->first() ?? $instance;
+		}
 		return $instance;
 	}
 
@@ -1200,49 +1174,7 @@ protected function castSet($key, $value) {
      */
     public static function insertOrIgnore(array $attributes)
     {
-        $instance = static::getQueryModel();
-        $table = Helpers::quoteIdentifier($instance->getTable());
-        // If $attributes is a list of records (array of arrays)
-        if (isset($attributes[0]) && is_array($attributes[0])) {
-            $columns = array_keys($attributes[0]);
-            $rows = $attributes;
-        } else {
-            $columns = array_keys($attributes);
-            $rows = [$attributes];
-        }
-        if ($instance->timestamps) {
-            $now = current_time('mysql');
-            if (!in_array($instance->createdAtColumn, $columns)) {
-                $columns[] = $instance->createdAtColumn;
-            }
-            if (!in_array($instance->updatedAtColumn, $columns)) {
-                $columns[] = $instance->updatedAtColumn;
-            }
-            foreach( $rows as $row_index => $row ) {
-                if( !isset( $rows[$row_index][$instance->createdAtColumn] ) ) {
-                    $rows[$row_index][$instance->createdAtColumn] = $now;
-                }
-                if (!isset($rows[$row_index][$instance->updatedAtColumn])) {
-                    $rows[$row_index][$instance->updatedAtColumn] = $now;
-                }
-            }
-        }
-        $placeholdersRow = '(' . implode(', ', array_fill(0, count($columns), '%s')) . ')';
-        $allPlaceholders = implode(', ', array_fill(0, count($rows), $placeholdersRow));
-        $allValues = [];
-        foreach ($rows as $row) {
-            foreach ($columns as $col) {
-                $allValues[] = $row[$col] ?? null;
-            }
-        }
-
-        $quotedColumns = array_map([Helpers::class, 'quoteIdentifier'], $columns);
-
-        $sql = 'INSERT IGNORE INTO ' . $table . ' (' . implode(', ', $quotedColumns) . ') VALUES ' . $allPlaceholders;
-
-        global $wpdb;
-        $result = $wpdb->query($wpdb->prepare($sql, ...$allValues));
-        return $result !== false;
+        return static::query(false)->upsert($attributes, [], []) !== false;
     }
 
     /**
@@ -1264,92 +1196,7 @@ protected function castSet($key, $value) {
      */
     public static function upsert(array $values, $uniqueBy, $update = null)
     {
-        $instance = static::getQueryModel();
-        $table = Helpers::quoteIdentifier($instance->getTable());
-
-        if (empty($values)) {
-            return 0;
-        }
-
-        // Normalize to array of arrays
-        if (!isset($values[0]) || !is_array($values[0])) {
-            $values = [$values];
-        }
-
-        // Every row must carry the same columns as the first — otherwise
-        // missing keys would silently become NULL and extra keys be dropped.
-        Helpers::validateConsistentColumns($values, static::class . '::upsert');
-
-        $uniqueBy = (array) $uniqueBy;
-
-        // Determine columns from first record
-        $columns = array_keys($values[0]);
-
-        // Add timestamps if enabled
-        if ($instance->timestamps) {
-            $now = current_time('mysql');
-            if (!in_array($instance->createdAtColumn, $columns)) {
-                $columns[] = $instance->createdAtColumn;
-            }
-            if (!in_array($instance->updatedAtColumn, $columns)) {
-                $columns[] = $instance->updatedAtColumn;
-            }
-            foreach ($values as $index => $row) {
-                if (!isset($values[$index][$instance->createdAtColumn])) {
-                    $values[$index][$instance->createdAtColumn] = $now;
-                }
-                if (!isset($values[$index][$instance->updatedAtColumn])) {
-                    $values[$index][$instance->updatedAtColumn] = $now;
-                }
-            }
-        }
-
-        // If update columns not specified, update all columns except the unique key columns
-        if ($update === null) {
-            $update = array_values(array_diff($columns, $uniqueBy));
-        }
-
-        if (empty($update)) {
-            // Nothing to update on duplicate — fall back to INSERT IGNORE behavior
-            return static::insertOrIgnore($values);
-        }
-
-        // Build placeholders
-        $placeholdersRow = '(' . implode(', ', array_fill(0, count($columns), '%s')) . ')';
-        $allPlaceholders = implode(', ', array_fill(0, count($values), $placeholdersRow));
-
-        $allValues = [];
-        foreach ($values as $row) {
-            foreach ($columns as $col) {
-                $allValues[] = $row[$col] ?? null;
-            }
-        }
-
-        // Build ON DUPLICATE KEY UPDATE clause
-        $updateParts = [];
-        foreach ($update as $col) {
-            $quoted = Helpers::quoteIdentifier($col);
-            $updateParts[] = $quoted . ' = VALUES(' . $quoted . ')';
-        }
-
-        // Always update the updated_at timestamp on duplicate if timestamps are enabled
-        if ($instance->timestamps && !in_array($instance->updatedAtColumn, $update)) {
-            $quoted = Helpers::quoteIdentifier($instance->updatedAtColumn);
-            $updateParts[] = $quoted . ' = VALUES(' . $quoted . ')';
-        }
-
-        $quotedColumns = array_map([Helpers::class, 'quoteIdentifier'], $columns);
-
-        $sql = sprintf(
-            'INSERT INTO %s (%s) VALUES %s ON DUPLICATE KEY UPDATE %s',
-            $table,
-            implode(', ', $quotedColumns),
-            $allPlaceholders,
-            implode(', ', $updateParts)
-        );
-
-        global $wpdb;
-        return $wpdb->query($wpdb->prepare($sql, ...$allValues));
+        return static::query(false)->upsert($values, $uniqueBy, $update);
     }
 
 	/**
@@ -1384,11 +1231,18 @@ protected function castSet($key, $value) {
 			return false;
 		}
 
-		$result = $this->exists ? $this->update() : $this->insert();
+		$dirty = !$this->exists || $this->isDirty();
+		if (!$this->exists) {
+			$result = $this->insert();
+		} else {
+			$result = !$dirty || $this->update();
+		}
 
 		if ($result !== false) {
 			// Touch parent timestamps if $touches is defined
-			$this->touchOwners();
+			if ($dirty) {
+				$this->touchOwners();
+			}
 
 			// saved (after-hook — result not used to halt)
 			$this->fireModelEvent('saved');
@@ -1469,113 +1323,24 @@ protected function castSet($key, $value) {
 			return;
 		}
 
-		// Pre-fetch all touched relations in one batch to avoid N+1 queries.
-		$this->eagerLoadTouchedRelations();
-
 		foreach ($this->touches as $relation) {
 			if (!method_exists($this, $relation)) {
 				continue;
 			}
-
-			$related = $this->$relation;
-			if ($related instanceof Model && $related->timestamps) {
-				$related->touch();
-			}
-		}
-	}
-
-	/**
-	 * Eager-load all relations listed in $touches to avoid N+1 queries.
-	 *
-	 * For belongsTo relations, batches the foreign-key lookup into a single
-	 * WHERE IN query. Other relation types are loaded individually since they
-	 * are uncommon in $touches and harder to batch.
-	 *
-	 * Results are stored in $_eagerLoaded so that __get() returns the cached
-	 * value without triggering a lazy-load query.
-	 *
-	 * @return void
-	 */
-	protected function eagerLoadTouchedRelations() {
-		// Group belongsTo relations by related class for batch loading.
-		$batchedByClass = [];
-		$singleRelations = [];
-
-		foreach ($this->touches as $relation) {
-			if (!method_exists($this, $relation)) {
+			$query = $this->$relation();
+			if (!$query instanceof QueryBuilder) {
 				continue;
 			}
-
-			// Call the relation method on a fresh instance to get context.
-			$modelClass = static::class;
-			$sampleQuery = (new $modelClass)->$relation();
-
-			if (!($sampleQuery instanceof \MJ\WPORM\QueryBuilder)) {
+			$ctx = $query->getRelationContext();
+			$class = $ctx['related'] ?? null;
+			if (!$class || !(new $class)->getTimestamps()) {
 				continue;
 			}
-
-			$context = $sampleQuery->getRelationContext();
-			$type = $context['type'] ?? null;
-
-			if ($type === 'belongsTo') {
-				$relClass = $context['related'];
-				if (!isset($batchedByClass[$relClass])) {
-					$batchedByClass[$relClass] = [];
-				}
-				$batchedByClass[$relClass][] = [
-					'relation'   => $relation,
-					'foreignKey' => $context['foreignKey'],
-					'ownerKey'   => $context['ownerKey'],
-				];
-			} else {
-				$singleRelations[] = $relation;
+			$owner = $query->first();
+			if ($owner) {
+				$owner->touch();
 			}
-		}
-
-		// Batch-load belongsTo relations: one query per related class.
-		foreach ($batchedByClass as $relClass => $relations) {
-			$fks = [];
-			foreach ($relations as $r) {
-				$fkValue = $this->attributes[$r['foreignKey']] ?? null;
-				if ($fkValue !== null) {
-					$fks[$r['foreignKey']] = $fkValue;
-				}
-			}
-
-			if (empty($fks)) {
-				foreach ($relations as $r) {
-					$this->setEagerLoaded($r['relation'], null);
-				}
-				continue;
-			}
-
-			$pk = (new $relClass)->getPrimaryKey();
-			$ids = array_unique(array_values($fks));
-
-			$results = $relClass::query()
-				->whereIn($pk, $ids)
-				->get();
-
-			// Index results by PK for fast lookup.
-			$index = [];
-			foreach ($results as $model) {
-				$index[$model->$pk] = $model;
-			}
-
-			// Map each relation to its loaded model.
-			foreach ($relations as $r) {
-				$fkValue = $fks[$r['foreignKey']] ?? null;
-				$this->setEagerLoaded($r['relation'], $fkValue === null ? null : ($index[$fkValue] ?? null));
-			}
-		}
-
-		// Load non-batchable relations individually.
-		foreach ($singleRelations as $relation) {
-			$modelClass = static::class;
-			$query = (new $modelClass)->$relation();
-			if ($query instanceof \MJ\WPORM\QueryBuilder) {
-				$this->setEagerLoaded($relation, $query->first());
-			}
+			unset($this->_eagerLoaded[$relation]);
 		}
 	}
 
@@ -1599,18 +1364,15 @@ protected function castSet($key, $value) {
 			return false;
 		}
 
-		$this->attributes[$this->updatedAtColumn] = current_time('mysql');
-
+		$key = $this->persistedKey();
+		if ($key === null) {
+			return false;
+		}
 		global $wpdb;
-		$pk = $this->primaryKey;
-		$result = $wpdb->update(
-			$this->getTable(),
-			[$this->updatedAtColumn => $this->attributes[$this->updatedAtColumn]],
-			[$pk => $this->attributes[$pk]]
-		);
-
+		$now = current_time('mysql');
+		$result = $wpdb->update($this->getTable(), [$this->updatedAtColumn => $now], [$this->primaryKey => $key]);
 		if ($result !== false) {
-			$this->original[$this->updatedAtColumn] = $this->attributes[$this->updatedAtColumn];
+			$this->_forceSetAttribute($this->updatedAtColumn, $now);
 		}
 
 		return $result !== false;
@@ -1648,8 +1410,7 @@ protected function castSet($key, $value) {
 		global $wpdb;
 		if ($this->timestamps) {
 			$now = current_time('mysql');
-			$this->attributes[$this->createdAtColumn] = $now;
-			$this->attributes[$this->updatedAtColumn] = $now;
+			$this->attributes += [$this->createdAtColumn => $now, $this->updatedAtColumn => $now];
 		}
 		$result = $wpdb->insert($this->getTable(), $this->attributes);
 		if ($result === false) {
@@ -1658,7 +1419,9 @@ protected function castSet($key, $value) {
 		$this->exists = true;
 		$this->wasRecentlyCreated = true;
 		$pk = $this->primaryKey;
-		$this->attributes[$pk] = $wpdb->insert_id;
+		if ($wpdb->insert_id || !isset($this->attributes[$pk])) {
+			$this->attributes[$pk] = $wpdb->insert_id;
+		}
 		$this->changes = $this->attributes;
 		$this->original = $this->attributes;
 
@@ -1675,14 +1438,12 @@ protected function castSet($key, $value) {
 		}
 
 		global $wpdb;
-		if ($this->timestamps) {
+		if ($this->timestamps && !$this->isDirty($this->updatedAtColumn)) {
 			$this->attributes[$this->updatedAtColumn] = current_time('mysql');
 		}
 		$pk = $this->primaryKey;
-		if (!isset($this->attributes[$pk]) && isset($this->$pk)) {
-			$this->attributes[$pk] = $this->$pk;
-		}
-		if (!isset($this->attributes[$pk])) {
+		$key = $this->persistedKey();
+		if ($key === null) {
 			return false;
 		}
 		$dirty = $this->getDirty();
@@ -1690,7 +1451,7 @@ protected function castSet($key, $value) {
 			$this->changes = [];
 			return true;
 		}
-		$result = $wpdb->update($this->getTable(), $dirty, [$pk => $this->attributes[$pk]]);
+		$result = $wpdb->update($this->getTable(), $dirty, [$pk => $key]);
 		if ($result === false) {
 			return false;
 		}
@@ -1749,19 +1510,21 @@ protected function castSet($key, $value) {
 	 * @return int|false
 	 */
 	protected function incrementOrDecrement($column, $amount, array $extra, $direction) {
-		$pk = $this->primaryKey;
-		if (!isset($this->attributes[$pk]) && isset($this->$pk)) {
-			$this->attributes[$pk] = $this->$pk;
-		}
-		if (!isset($this->attributes[$pk])) {
-			// Cannot scope the update without a primary key value
+		$key = $this->persistedKey();
+		if (!$this->exists || $key === null) {
 			return false;
 		}
-
-		$query = static::query()->where($pk, $this->attributes[$pk]);
+		if ($this->timestamps && !array_key_exists($this->updatedAtColumn, $extra)) {
+			$extra[$this->updatedAtColumn] = current_time('mysql');
+		}
+		$query = static::withTrashed(static::query(false))->where($this->primaryKey, $key);
 		$result = $direction > 0
 			? $query->increment($column, $amount, $extra)
 			: $query->decrement($column, $amount, $extra);
+
+		if (!$result) {
+			return $result;
+		}
 
 		// Sync the new value(s) onto the in-memory model so it reflects the change.
 		// Read through get-casts first ('int' casts return real ints) so integer
@@ -1780,45 +1543,55 @@ protected function castSet($key, $value) {
 			$this->attributes[$key] = $value;
 			$this->original[$key] = $value;
 		}
-		if ($this->timestamps && !array_key_exists($this->updatedAtColumn, $extra)) {
-			// incrementOrDecrement() on the query builder auto-touches updated_at;
-			// mirror that onto the in-memory model too (best-effort, approximate).
-			$now = current_time('mysql');
-			$this->attributes[$this->updatedAtColumn] = $now;
-			$this->original[$this->updatedAtColumn] = $now;
-		}
 
 		return $result;
 	}
 
+	/** Return the stored identity while a primary-key change is pending. */
+	protected function persistedKey() {
+		return $this->original[$this->primaryKey] ?? $this->attributes[$this->primaryKey] ?? null;
+	}
+
 	public function delete() {
-		$pk = $this->primaryKey;
-		if (!isset($this->attributes[$pk])) {
+		if (!$this->softDeletes) {
+			return $this->deletePermanently();
+		}
+		if (!$this->exists || $this->persistedKey() === null || $this->fireModelEvent('deleting') === false
+			|| $this->fireModelEvent('softDeleting') === false) {
 			return false;
 		}
-
-		if ($this->softDeletes) {
-			// softDeleting before-hook
-			if ($this->fireModelEvent('softDeleting') === false) {
-				return false;
-			}
-			global $wpdb;
-			$this->attributes[$this->deletedAtColumn] = $this->softDeleteType === 'boolean' ? 1 : current_time('mysql');
-			$wpdb->update($this->getTable(), [$this->deletedAtColumn => $this->attributes[$this->deletedAtColumn]], [$pk => $this->attributes[$pk]]);
-			$this->exists = true;
-			// softDeleted after-hook
-			$this->fireModelEvent('softDeleted');
-			return true;
-		}
-
-		// deleting before-hook
-		if ($this->fireModelEvent('deleting') === false) {
+		if (!$this->writeDeletionState($this->softDeleteType === 'boolean' ? 1 : current_time('mysql'))) {
 			return false;
 		}
+		$this->fireModelEvent('softDeleted');
+		$this->fireModelEvent('deleted');
+		return true;
+	}
+
+	private function writeDeletionState($value) {
 		global $wpdb;
-		$wpdb->delete($this->getTable(), [$this->primaryKey => $this->attributes[$this->primaryKey]]);
+		$data = [$this->deletedAtColumn => $value];
+		if ($this->timestamps) {
+			$data[$this->updatedAtColumn] = current_time('mysql');
+		}
+		if ($wpdb->update($this->getTable(), $data, [$this->primaryKey => $this->persistedKey()]) === false) {
+			return false;
+		}
+		$this->attributes = array_replace($this->attributes, $data);
+		$this->original = array_replace($this->original, $data);
+		return true;
+	}
+
+	private function deletePermanently() {
+		global $wpdb;
+		$key = $this->persistedKey();
+		if (!$this->exists || $key === null || $this->fireModelEvent('deleting') === false) {
+			return false;
+		}
+		if ($wpdb->delete($this->getTable(), [$this->primaryKey => $key]) === false) {
+			return false;
+		}
 		$this->exists = false;
-		// deleted (after-hook)
 		$this->fireModelEvent('deleted');
 		return true;
 	}
@@ -1832,10 +1605,7 @@ protected function castSet($key, $value) {
 	 * instance without modifying the current one (Eloquent-style fresh()).
 	 *
 	 * Queries by primary key only and bypasses global scopes — matching
-	 * Eloquent's newQueryWithoutScopes() — since refetching "this exact row"
-	 * should not be hidden by an unrelated global scope. Soft-delete scoping
-	 * still applies: if the row has since been soft-deleted (and $withTrashed
-	 * isn't used), it simply won't be found.
+	 * Eloquent's newQueryWithoutScopes(). The lookup includes soft-deleted rows.
 	 *
 	 * Optionally eager-loads relations on the fresh instance, exactly like
 	 * Model::with() / QueryBuilder::with().
@@ -1850,11 +1620,11 @@ protected function castSet($key, $value) {
 	 */
 	public function fresh($with = []) {
 		$pk = $this->primaryKey;
-		if (!isset($this->attributes[$pk])) {
+		if (!$this->exists || $this->persistedKey() === null) {
 			return null;
 		}
 
-		$query = static::query(false)->where($pk, $this->attributes[$pk]);
+		$query = static::withTrashed(static::query(false))->where($pk, $this->persistedKey());
 
 		if (!empty($with)) {
 			$query->with($with);
@@ -1889,11 +1659,7 @@ protected function castSet($key, $value) {
 		}
 		$except = array_unique($except);
 
-		foreach ($this->attributes as $key => $value) {
-			if (!in_array($key, $except, true)) {
-				$instance->setAttributeDirectly($key, $value);
-			}
-		}
+		$instance->attributes = array_diff_key($this->attributes, array_flip($except));
 
 		return $instance;
 	}
@@ -1909,8 +1675,7 @@ protected function castSet($key, $value) {
 	 * re-access them via property access or with() after refreshing.
 	 *
 	 * Throws ModelNotFoundException if the row no longer exists in the
-	 * database (e.g. it was deleted, or soft-deleted and excluded by the
-	 * default scope), mirroring Eloquent's refresh() behavior.
+	 * database. An unsaved instance is returned as-is.
 	 *
 	 * Usage:
 	 *   $user->refresh(); // $user now reflects the current DB row
@@ -1919,15 +1684,12 @@ protected function castSet($key, $value) {
 	 * @throws ModelNotFoundException
 	 */
 	public function refresh() {
-		$pk = $this->primaryKey;
-		if (!isset($this->attributes[$pk])) {
-			throw (new ModelNotFoundException())->setModel(static::class);
+		if (!$this->exists) {
+			return $this;
 		}
-
-		$fresh = static::query(false)->where($pk, $this->attributes[$pk])->first();
-
+		$fresh = $this->fresh();
 		if ($fresh === null) {
-			throw (new ModelNotFoundException())->setModel(static::class, $this->attributes[$pk]);
+			throw (new ModelNotFoundException())->setModel(static::class, $this->persistedKey());
 		}
 
 		$this->attributes = $fresh->attributes;
@@ -1942,44 +1704,19 @@ protected function castSet($key, $value) {
 	}
 
 	public function restore() {
-		if ($this->softDeletes && $this->trashed()) {
-			$pk = $this->primaryKey;
-			if (!isset($this->attributes[$pk])) {
-				return false;
-			}
-
-			// restoring before-hook
-			if ($this->fireModelEvent('restoring') === false) {
-				return false;
-			}
-			global $wpdb;
-			$this->attributes[$this->deletedAtColumn] = $this->softDeleteType === 'boolean' ? 0 : null;
-			$wpdb->update($this->getTable(), [$this->deletedAtColumn => $this->attributes[$this->deletedAtColumn]], [$pk => $this->attributes[$pk]]);
-			$this->exists = true;
-			// restored after-hook
-			$this->fireModelEvent('restored');
-			return true;
+		if (!$this->exists || !$this->trashed() || $this->persistedKey() === null
+			|| $this->fireModelEvent('restoring') === false) {
+			return false;
 		}
-		return false;
+		if (!$this->writeDeletionState($this->softDeleteType === 'boolean' ? 0 : null)) {
+			return false;
+		}
+		$this->fireModelEvent('restored');
+		return true;
 	}
 
-public function forceDelete() {
-    if ($this->softDeletes) {
-        $pk = $this->primaryKey;
-        if (!isset($this->attributes[$pk])) {
-            return false;
-        }
-
-        if ($this->fireModelEvent('deleting') === false) {
-            return false;
-        }
-        global $wpdb;
-        $wpdb->delete($this->getTable(), [$pk => $this->attributes[$pk]]);
-        $this->exists = false;
-        $this->fireModelEvent('deleted');
-        return true;
-    }
-    return $this->delete();
+	public function forceDelete() {
+		return $this->deletePermanently();
 	}
 
 	/**
@@ -1990,40 +1727,46 @@ public function forceDelete() {
      * @return bool
      */
     public function forceDeleteWith(array $relations = []) {
-        foreach ($relations as $relation) {
-            if (!method_exists($this, $relation)) {
-                continue;
-            }
-            $related = $this->$relation();
+        if (!$this->exists || $this->persistedKey() === null) {
+            return false;
+        }
 
-            // All relationship methods return a QueryBuilder; resolve it based
-            // on its relation type (single model vs collection of models).
-            if ($related instanceof \MJ\WPORM\QueryBuilder) {
-                $context = $related->getRelationContext();
-                $type = $context['type'] ?? null;
-                if ($type === 'belongsTo' || $type === 'hasOne' || $type === 'hasOneThrough' || $type === 'hasOneOfMany' || $type === 'morphOne' || $type === 'morphTo') {
-                    $resolved = $related->first();
-                    if ($resolved instanceof \MJ\WPORM\Model) {
-                        $resolved->forceDelete();
+        $halted = new \RuntimeException('A cascading delete was halted.');
+        try {
+            return DB::transaction(function () use ($relations, $halted) {
+                foreach ($relations as $relation) {
+                    if (!method_exists($this, $relation) || method_exists(self::class, $relation)) {
+                        continue;
                     }
-                } else {
-                    foreach ($related->get() as $item) {
-                        if ($item instanceof \MJ\WPORM\Model) {
-                            $item->forceDelete();
+                    $related = $this->$relation();
+                    if ($related instanceof QueryBuilder) {
+                        $type = $related->getRelationContext()['type'] ?? null;
+                        if (!$type) {
+                            continue;
+                        }
+                        $related->withTrashed();
+                        $single = in_array($type, ['belongsTo', 'hasOne', 'hasOneThrough', 'hasOneOfMany', 'morphOne', 'morphTo'], true);
+                        $related = $single ? $related->first() : $related->get();
+                    }
+                    $items = $related instanceof Collection ? $related : [$related];
+                    foreach ($items as $item) {
+                        if ($item instanceof Model && !$item->forceDelete()) {
+                            throw $halted;
                         }
                     }
                 }
-            } elseif ($related instanceof \MJ\WPORM\Model) {
-                $related->forceDelete();
-            } elseif ($related instanceof \MJ\WPORM\Collection) {
-                foreach ($related as $item) {
-                    if ($item instanceof \MJ\WPORM\Model) {
-                        $item->forceDelete();
-                    }
+                if (!$this->forceDelete()) {
+                    throw $halted;
                 }
+                return true;
+            });
+        } catch (\Throwable $e) {
+            $this->exists = true;
+            if ($e === $halted) {
+                return false;
             }
+            throw $e;
         }
-        return $this->forceDelete();
     }
 
 	/**
@@ -2032,12 +1775,7 @@ public function forceDelete() {
 	 */
 	public static function tableName()
 	{
-		$class = static::class;
-		if (isset(static::$tableNameCache[$class])) {
-			return static::$tableNameCache[$class];
-		}
-		static::$tableNameCache[$class] = static::getQueryModel()->getTable();
-		return static::$tableNameCache[$class];
+		return static::getQueryModel()->getTable();
 	}
 
 	/**
@@ -2088,9 +1826,9 @@ public function forceDelete() {
 			foreach ($localKey as $key) {
 				$values[] = $this->$key;
 			}
-			$query->whereCompositeIn($foreignKey, [$values]);
+			$query->whereCompositeIn($foreignKey, in_array(null, $values, true) ? [] : [$values]);
 		} else {
-			$query->where($foreignKey, $this->$localKey);
+			$query->whereIn($foreignKey, $this->$localKey === null ? [] : [$this->$localKey]);
 		}
 		return $query->setRelationContext('hasOne', [
 			'foreignKey' => $foreignKey,
@@ -2127,9 +1865,9 @@ public function forceDelete() {
 			foreach ($localKey as $key) {
 				$values[] = $this->$key;
 			}
-			$query->whereCompositeIn($foreignKey, [$values]);
+			$query->whereCompositeIn($foreignKey, in_array(null, $values, true) ? [] : [$values]);
 		} else {
-			$query->where($foreignKey, $this->$localKey);
+			$query->whereIn($foreignKey, $this->$localKey === null ? [] : [$this->$localKey]);
 		}
 		$query->limit(1);
 
@@ -2164,9 +1902,9 @@ public function forceDelete() {
             foreach ($localKey as $key) {
                 $values[] = $this->$key;
             }
-            $query->whereCompositeIn($foreignKey, [$values]);
+            $query->whereCompositeIn($foreignKey, in_array(null, $values, true) ? [] : [$values]);
         } else {
-            $query->where($foreignKey, $this->$localKey);
+            $query->whereIn($foreignKey, $this->$localKey === null ? [] : [$this->$localKey]);
         }
         return $query->setRelationContext('hasMany', [
             'foreignKey' => $foreignKey,
@@ -2215,12 +1953,12 @@ public function forceDelete() {
         $localKey         = $this->primaryKey;
 
         $query = $related::query();
-        $query->join(
+        $query->select([$relatedTable . '.*'])->join(
             $pivotTable,
             "$relatedTable.$relatedPrimaryKey",
             '=',
             "$pivotTable.$relatedPivotKey"
-        )->where("$pivotTable.$foreignPivotKey", $this->$localKey);
+        )->whereIn("$pivotTable.$foreignPivotKey", $this->$localKey === null ? [] : [$this->$localKey]);
 
         return $query->setRelationContext('belongsToMany', [
             'pivotTable'      => $pivotTable,
@@ -2264,12 +2002,12 @@ public function forceDelete() {
         $throughPK     = $throughInstance->getPrimaryKey();
 
         $query = $related::query();
-        $query->join(
+        $query->select([$relatedTable . '.*'])->join(
             $throughTable,
             "$relatedTable.$secondKey",
             '=',
             "$throughTable.$throughPK"
-        )->where("$throughTable.$firstKey", $this->$localKey);
+        )->whereIn("$throughTable.$firstKey", $this->$localKey === null ? [] : [$this->$localKey]);
 
         return $query->setRelationContext('hasManyThrough', [
             'firstKey'     => $firstKey,
@@ -2310,12 +2048,12 @@ public function forceDelete() {
         $throughPK     = $throughInstance->getPrimaryKey();
 
         $query = $related::query();
-        $query->join(
+        $query->select([$relatedTable . '.*'])->join(
             $throughTable,
             "$relatedTable.$secondKey",
             '=',
             "$throughTable.$throughPK"
-        )->where("$throughTable.$firstKey", $this->$localKey)
+        )->whereIn("$throughTable.$firstKey", $this->$localKey === null ? [] : [$this->$localKey])
          ->limit(1);
 
         return $query->setRelationContext('hasOneThrough', [
@@ -2372,7 +2110,6 @@ public function forceDelete() {
             'ownerKey'       => $ownerKey,
             'foreignValue'   => $foreignValue,
             'related'        => $related,
-            'baseWhereCount' => $query->getWhereCount(),
         ]);
     }
 
@@ -2406,7 +2143,7 @@ public function forceDelete() {
 
 		$query = $related::query()
 			->where($type, $morphClass)
-			->where($id, $this->$localKey);
+			->whereIn($id, $this->$localKey === null ? [] : [$this->$localKey]);
 
 		return $query->setRelationContext('morphOne', [
 			'morphType'  => $type,
@@ -2440,7 +2177,7 @@ public function forceDelete() {
 
 		$query = $related::query()
 			->where($type, $morphClass)
-			->where($id, $this->$localKey);
+			->whereIn($id, $this->$localKey === null ? [] : [$this->$localKey]);
 
 		return $query->setRelationContext('morphMany', [
 			'morphType'  => $type,
@@ -2488,7 +2225,7 @@ public function forceDelete() {
 		// Resolve a morph map alias back to a real class, if one is registered.
 		$relatedClass = $morphClass !== null ? static::getMorphedModel($morphClass) : null;
 
-		if ($relatedClass === null || $foreignValue === null || !class_exists($relatedClass)) {
+		if ($relatedClass === null || $foreignValue === null || !is_subclass_of($relatedClass, self::class)) {
 			// No concrete type/id on this row (or an unmapped/unknown type) —
 			// return an always-empty, but still chainable, query so callers
 			// (including with()/whereHas()) get consistent behavior instead
@@ -2574,14 +2311,7 @@ public function forceDelete() {
 
 	public function newFromBuilder(array $attributes) {
 		$instance = new static;
-		foreach ($attributes as $key => $value) {
-			$instance->attributes[$key] = $instance->castGet($key, $value);
-			// Set the property for the primary key if present, bypassing
-			// mass-assignment guards since this is internal DB hydration.
-			if ($key === $instance->primaryKey) {
-				$instance->setAttributeDirectly($instance->primaryKey, $value);
-			}
-		}
+		$instance->attributes = $attributes;
 		$instance->original = $instance->attributes;
 		$instance->exists = true;
 		return $instance;
@@ -2641,9 +2371,7 @@ public function forceDelete() {
 	public function toArray() {
         $attributes = [];
         foreach ($this->attributes as $key => $value) {
-            $attributes[$key] = isset($this->casts[$key])
-                ? $this->castGet($key, $value)
-                : $value;
+            $attributes[$key] = $this->getAttribute($key);
         }
         // Add already eager loaded relations only (avoid infinite loop)
         foreach ($this->_eagerLoaded as $relation => $data) {
@@ -2661,7 +2389,7 @@ public function forceDelete() {
         foreach ($this->appends as $appended) {
             $method = 'get' . Helpers::convert_to_pascal_case($appended) . 'Attribute';
             if (method_exists($this, $method)) {
-                $attributes[$appended] = $this->$method();
+                $attributes[$appended] = $this->getAttribute($appended);
             } elseif (property_exists($this, $appended)) {
                 $attributes[$appended] = $this->$appended;
             }
@@ -2801,7 +2529,14 @@ public function forceDelete() {
     }
 
 	public function getOriginal($key = null) {
-		return $key ? ($this->original[$key] ?? null) : array_values($this->original);
+		if ($key !== null) {
+			return $this->castGet($key, $this->original[$key] ?? null);
+		}
+		$values = [];
+		foreach ($this->original as $name => $value) {
+			$values[$name] = $this->castGet($name, $value);
+		}
+		return $values;
 	}
 
 	/**
@@ -2882,7 +2617,7 @@ public function forceDelete() {
 			return null;
 		}
 
-		static::boot();
+		static::bootIfNotBooted();
 
 		$eventClass      = $eventMap[$event];
 		$observers       = static::getObservers();
@@ -2995,9 +2730,17 @@ public function forceDelete() {
 	public function getDirty() {
 		$dirty = [];
 		foreach ($this->attributes as $key => $value) {
-			if (!array_key_exists($key, $this->original) || $value !== $this->original[$key]) {
-				$dirty[$key] = $value;
+			if (array_key_exists($key, $this->original)) {
+				$original = $this->original[$key];
+				if ($value === $original) {
+					continue;
+				}
+				if ($value !== null && $original !== null && $this->hasCast($key, ['int', 'integer', 'bool', 'boolean', 'float', 'double', 'array', 'json'])
+					&& $this->castGet($key, $value) === $this->castGet($key, $original)) {
+					continue;
+				}
 			}
+			$dirty[$key] = $value;
 		}
 		return $dirty;
 	}
@@ -3047,7 +2790,7 @@ public function forceDelete() {
 	}
 
 	public function offsetExists($offset): bool {
-		return isset($this->attributes[$offset]);
+		return $this->__isset($offset);
 	}
 
     #[\ReturnTypeWillChange]
@@ -3056,17 +2799,7 @@ public function forceDelete() {
 	}
 
 	public function offsetSet($offset, $value): void {
-		if (!$this->isFillableAttribute($offset)) {
-			error_log(sprintf(
-				'WPORM: Mass-assignment guard blocked ArrayAccess set of "%s" on %s. '
-				. 'Add "%s" to $fillable or set $guarded to [] to allow this.',
-				$offset,
-				static::class,
-				$offset
-			));
-			return;
-		}
-		$this->setAttributeDirectly($offset, $value);
+		$this->__set($offset, $value);
 	}
 
 	public function offsetUnset($offset): void {
@@ -3084,6 +2817,7 @@ public function forceDelete() {
         $query = $query ?: static::query();
         if ($instance->softDeletes) {
             $query->withTrashed = true;
+            $query->onlyTrashed = false;
         }
         return $query;
     }
@@ -3126,7 +2860,7 @@ public function forceDelete() {
      * @return \MJ\WPORM\QueryBuilder
      */
     public static function with($relations) {
-        return static::query()->with($relations);
+        return static::query()->with(...func_get_args());
     }
 
     /**
@@ -3139,7 +2873,7 @@ public function forceDelete() {
      * @return \MJ\WPORM\QueryBuilder
      */
     public static function without($relations) {
-        return static::query()->without($relations);
+        return static::query()->without(...func_get_args());
     }
 
     /**
@@ -3166,7 +2900,7 @@ public function forceDelete() {
     }
 
     public static function withCount($relations) {
-        return static::query()->withCount($relations);
+        return static::query()->withCount(...func_get_args());
     }
 
     public static function withSum($relations, string $column) {

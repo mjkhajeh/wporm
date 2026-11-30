@@ -36,7 +36,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
 
     public function toArray() {
         return array_map(function($item) {
-            return is_object($item) && method_exists($item, 'toArray') ? $item->toArray() : (array)$item;
+            return is_object($item) && method_exists($item, 'toArray') ? $item->toArray() : (is_object($item) ? (array) $item : $item);
         }, $this->items);
     }
 
@@ -91,11 +91,11 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return static
      */
     public function reverse() {
-        return new static(array_reverse($this->items), $this->modelClass);
+        return new static(array_reverse($this->items, true), $this->modelClass);
     }
 
     public function slice($offset, $length = null) {
-        return new static(array_slice($this->items, $offset, $length), $this->modelClass);
+        return new static(array_slice($this->items, $offset, $length, true), $this->modelClass);
     }
 
     // Countable
@@ -173,16 +173,10 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return array
      */
     public function pluck($key, $indexKey = null) {
-        if (!$indexKey && function_exists('wp_list_pluck')) {
-            return wp_list_pluck($this->toArray(), $key, $indexKey);
-        }
         $results = [];
-        foreach ($this->toArray() as $array) {
-            if ($indexKey !== null && isset($array[$indexKey])) {
-                $results[Helpers::arrayKey($array[$indexKey])] = $array[$key] ?? null;
-            } else {
-                $results[] = $array[$key] ?? null;
-            }
+        foreach ($this->items as $index => $item) {
+            $index = $indexKey === null ? $index : Helpers::arrayKey($this->valueFor($item, $indexKey));
+            $results[$index] = $this->valueFor($item, $key);
         }
         return $results;
     }
@@ -208,9 +202,13 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return static
      */
     public function filter(?callable $callback = null) {
-        $items = $callback === null
-            ? array_filter($this->items)
-            : array_filter($this->items, $callback);
+        if ($callback === null) {
+            $items = array_filter($this->items);
+        } elseif (is_string($callback) && function_exists($callback) && (new \ReflectionFunction($callback))->isInternal()) {
+            $items = array_filter($this->items, $callback);
+        } else {
+            $items = array_filter($this->items, $callback, ARRAY_FILTER_USE_BOTH);
+        }
 
         return new static($items, $this->modelClass);
     }
@@ -281,13 +279,13 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
 
     /**
      * Return a new collection with the first $limit items from the beginning.
-     * Negative values are treated like array_slice() and omit the last |$limit| values.
+     * Negative values select the last |$limit| items.
      *
      * @param int $limit
      * @return static
      */
     public function take($limit) {
-        return $this->slice(0, $limit);
+        return $limit < 0 ? $this->slice($limit) : $this->slice(0, $limit);
     }
 
     /**
@@ -566,7 +564,14 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * Map items using a callback.
      */
     public function map(callable $callback) {
-        return new static(array_map($callback, $this->items), $this->modelClass);
+        if (is_string($callback) && function_exists($callback) && (new \ReflectionFunction($callback))->isInternal()) {
+            return new static(array_map($callback, $this->items), $this->modelClass);
+        }
+        $items = [];
+        foreach ($this->items as $key => $item) {
+            $items[$key] = $callback($item, $key);
+        }
+        return new static($items, $this->modelClass);
     }
 
     /**
@@ -577,7 +582,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return $this
      */
     public function transform(callable $callback) {
-        $this->items = array_map($callback, $this->items);
+        $this->items = $this->map($callback)->all();
 
         return $this;
     }
@@ -1176,10 +1181,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return int|float|null
      */
     public function avg($key = null) {
-        if ($this->isEmpty()) {
-            return null;
-        }
-        return $this->sum($key) / $this->count();
+        return $this->lazy()->avg($key);
     }
 
     /**
@@ -1201,11 +1203,7 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return mixed|null
      */
     public function min($key = null) {
-        if ($this->isEmpty()) {
-            return null;
-        }
-        $values = $key === null ? $this->items : array_map(fn($item) => $this->valueFor($item, $key), $this->items);
-        return min($values);
+        return $this->lazy()->min($key);
     }
 
     /**
@@ -1217,10 +1215,6 @@ class Collection implements \ArrayAccess, \IteratorAggregate, \Countable {
      * @return mixed|null
      */
     public function max($key = null) {
-        if ($this->isEmpty()) {
-            return null;
-        }
-        $values = $key === null ? $this->items : array_map(fn($item) => $this->valueFor($item, $key), $this->items);
-        return max($values);
+        return $this->lazy()->max($key);
     }
 }

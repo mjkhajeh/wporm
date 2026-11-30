@@ -6,6 +6,8 @@ This document lists all supported cast types in WPORM, with a title and descript
 
 ## Built-in Cast Types
 
+SQL `NULL` stays `null` for built-in casts. Hydrated models retain the stored representation internally and apply casts when an attribute is read. A timestamp of zero represents the Unix epoch.
+
 ### int / integer
 **Description:**
 Casts the attribute to an integer when accessed and ensures it is stored as an integer in the database.
@@ -34,7 +36,7 @@ Casts the attribute to an array when accessed. When saving, the array is JSON-en
 **Description:**
 Casts the attribute to an array when accessed (by decoding JSON). When saving, the value is JSON-encoded. Useful for storing structured data.
 
-**Error handling:** If the value is empty or `json_decode()` fails on read (malformed JSON), `null` is returned. If `json_encode()` fails on write (e.g. malformed UTF-8), the error is logged and `null` is stored instead of a corrupt value.
+The built-in `json` and `array` casts preserve valid scalar JSON values such as `false` and `0`. An empty string or malformed JSON reads as `null`. Encoding an invalid value on assignment throws `JsonException`.
 
 ---
 
