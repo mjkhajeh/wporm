@@ -1,221 +1,237 @@
-# Graph Report - ORM  (2026-10-27)
+# Graph Report - ORM  (2026-12-01)
 
 ## Corpus Check
-- 69 files · ~89,570 words
+- 76 files · ~92,185 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 2 file(s) not represented in the graph (top: (none) 2)
 
 ## Summary
-- 1093 nodes · 2094 edges · 81 communities (22 shown, 59 thin omitted)
+- 1178 nodes · 2241 edges · 98 communities (22 shown, 76 thin omitted)
 - Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 157 edges (avg confidence: 0.85)
 - Token cost: 0 input · 0 output
 
 ## Community Hubs (Navigation)
-- Query Builder Core
-- Shared Query Utilities
-- Models and Scopes
-- Blueprint Column Types
-- Database Facade
-- Eloquent Collections
-- Relationship Loading
-- Blueprint Examples
-- Lazy Collections
-- Query Execution
-- Collection Transformations
-- Lifecycle Event Classes
-- Model Attributes and Casts
-- Column Definitions
-- Lazy Collection Closures
-- Model Lookup Exceptions
-- WordPress Models
-- Pivot Models
-- Composer Package Setup
-- Model Boot and Events
-- Pagination and Iteration
-- Lazy Collection Aggregates
-- Methods Reference
-- Attribute Casting Docs
-- Lazy Examples and Users
-- Custom Attribute Casts
-- Query Debugging
-- Event Dispatcher
-- Readme Feature Guide
-- Schema Definition Docs
-- Documentation Index
-- Collection Serialization
-- Relationship Query Example
-- Relationship Feature Docs
-- Readme Relations and Loading
-- WordPress Comment Models
-- Blueprint Column Placement
-- Blueprint Numeric Precision
-- Derived Table Queries
-- Conditional Query Example
-- Query Scopes
-- Comment and Site Metadata
-- WordPress Post Models
-- WordPress Core Integration
-- Term Taxonomy Models
-- Project Agent Guidelines
-- Composite Relationship Example
-- Review Relationship Example
-- Mass Pruning
-- Prunable Models
-- WordPress Blog Models
-- WordPress Site Models
-- WordPress Term Models
-- Term Relationship Models
-- Blueprint Schema Concepts
-- Product Relationship Example
-- Blog Metadata
-- Post Metadata
-- User Metadata
-- Product Model Example
-- Truncate Example
-- Model Event Documentation
-- Agent Documentation
+- QueryBuilder addIn()
+- Blueprint addColumn()
+- DynamicWhereUser DemoProduct
+- ChildEntry Entry
+- Array Cast Boolean Cast
+- DB ExampleWithAppends
+- SchemaBuilder  construct()
+- Helpers renameColumn()
+- implode() validateConsistentColumns()
+- Collection after()
+- LazyCollection all()
+- hydrateRow() prepareSql()
+- Created Creating
+- ExampleWithAppends Parts
+- ColumnDefinition  call()
+- count() LazyCollection.php
+- MassAssignmentException ModelNotFoundException
+- addDefaultPageOrder() chunk()
+- Link Option
+- Collection $dispatchesEvents
+- Pivot  construct()
+- composer.json authors
+- Casting and toArray() Debug Property
+- Collection.php
+- Record Creation delete()
+- average() avg()
+- Aggregate Sub Selects belongsTo()
+- castGet() decrement()
+- User comments()
+- CastableInterface JsonCast
+- EventDispatcher callListener()
+- User booted()
+- WREPost WREUser
+- Comment author()
+- after() Closure
+- decimal() double()
+- flatten() flattenItems()
+- User WhenExample.php
+- Attribute Accessors and Mutators Attribute
+- JOIN Clauses Query API
+- Scope ScopeInterface
+- WordPress Core Models WordPress Core
+- Batch Processing chunk()
+- TermTaxonomy posts()
+- Composer PSR 4 Autoloading WordPress
+- ExampleSpecialist ExampleSpecialistSpeciality
+- Review product()
+- Prunable prunable()
+- Blog meta()
+- Site blogs()
+- Term meta()
+- TermRelationship post()
+- ColumnDefinition Column Modifiers
+- Blueprint Column Types Foreign Key
+- Product reviews()
+- BlogMeta blog()
+- CommentMeta comment()
+- SiteMeta network()
+- TermMeta term()
+- UserMeta user()
+- Product Product.php
+- TruncateItem TruncateExample.php
+- Repository Guidelines
+- Blueprint Column Types Documentation
+- Aggregate Methods
+- Dynamic WHERE Clauses
+- Insert or Ignore
+- Pagination
+- Row Locking
+- WordPress Core Models Documentation
 
 ## God Nodes (most connected - your core abstractions)
-1. `QueryBuilder` - 215 edges
-2. `Model` - 192 edges
-3. `Blueprint` - 128 edges
-4. `Collection` - 83 edges
+1. `QueryBuilder` - 233 edges
+2. `Model` - 198 edges
+3. `Blueprint` - 126 edges
+4. `Collection` - 86 edges
 5. `LazyCollection` - 49 edges
-6. `WordPressModel` - 21 edges
-7. `DB` - 15 edges
-8. `ModelEvent` - 15 edges
-9. `ColumnDefinition` - 14 edges
-10. `QueryLogger` - 12 edges
+6. `SchemaBuilder` - 31 edges
+7. `WordPressModel` - 21 edges
+8. `WPORM` - 19 edges
+9. `DB` - 17 edges
+10. `ModelEvent` - 16 edges
 
 ## Surprising Connections (you probably didn't know these)
 - `User` --inherits--> `Model`  [EXTRACTED]
   Example/WhenExample.php → Model.php
-- `Blueprint` --references--> `Column Modifiers`  [EXTRACTED]
-  Blueprint.php → Blueprint.md
-- `Blueprint` --references--> `Blueprint Column Types`  [EXTRACTED]
-  Blueprint.php → Blueprint.md
-- `Schema Indexing` --references--> `Blueprint`  [EXTRACTED]
-  Blueprint.md → Blueprint.php
-- `SchemaBuilder` --references--> `Blueprint`  [EXTRACTED]
-  Blueprint.md → Blueprint.php
+- `Model Community Hub` --rationale_for--> `Model`  [INFERRED]
+  graphify-out/memory/query_20261026_230355_2c8a9910_why_does_model_connect_so_many_communities__includ.md → Readme.md
+- `Model Community Hub` --rationale_for--> `save()`  [INFERRED]
+  graphify-out/memory/query_20261026_230355_2c8a9910_why_does_model_connect_so_many_communities__includ.md → Methods.md
+- `Model Community Hub` --rationale_for--> `Relationships`  [INFERRED]
+  graphify-out/memory/query_20261026_230355_2c8a9910_why_does_model_connect_so_many_communities__includ.md → Methods.md
+- `Model Community Hub` --rationale_for--> `Eager Loading`  [INFERRED]
+  graphify-out/memory/query_20261026_230355_2c8a9910_why_does_model_connect_so_many_communities__includ.md → Methods.md
 
 ## Import Cycles
 - None detected.
 
 ## Hyperedges (group relationships)
-- **WPORM Query Execution Flow** — readme_model, readme_query_builder, readme_raw_table_queries, readme_bound_sql [INFERRED 0.85]
-- **Relationship Loading and Aggregation Pattern** — methods_relationships, methods_eager_loading, methods_with_count, methods_relationship_aggregates [EXTRACTED 1.00]
 - **WordPress Multisite Model Access Pattern** — wordpresscore_core_models, wordpresscore_wordpress_model, wordpresscore_multisite_resolution [EXTRACTED 1.00]
+- **Query Construction Pipeline** — readme_query_builder, methods_query, methods_where, methods_subqueries, methods_join, methods_row_locking [INFERRED 0.85]
+- **Model Persistence Lifecycle** — readme_model, methods_persistence, methods_save, methods_delete, methods_events, methods_observers [INFERRED 0.95]
+- **Relationship Loading System** — methods_relationships, methods_eager_loading, methods_with_count, methods_aggregate_subselect, methods_where_has, methods_polymorphic [INFERRED 0.95]
 
-## Communities (81 total, 59 thin omitted)
+## Communities (98 total, 76 thin omitted)
 
-### Community 2 - "Shared Query Utilities"
+### Community 1 - "Blueprint addColumn()"
 Cohesion: 0.07
-Nodes (4): Helpers, {closure#12}(), {closure#13}(), {closure#14}()
+Nodes (3): Blueprint, Schema Indexing, SchemaBuilder
 
-### Community 3 - "Models and Scopes"
-Cohesion: 0.04
+### Community 2 - "DynamicWhereUser DemoProduct"
+Cohesion: 0.05
 Nodes (3): DynamicWhereUser, DemoProduct, Model
 
-### Community 5 - "Database Facade"
+### Community 3 - "ChildEntry Entry"
 Cohesion: 0.05
+Nodes (15): Anonymous Model, Closure-Based FROM, Derived Table, Plain Table Query, QueryBuilder-Based FROM, Raw Insert, WordPress Table Prefixing, DB Table Upsert (+7 more)
+
+### Community 4 - "Array Cast Boolean Cast"
+Cohesion: 0.05
+Nodes (46): Array Cast, Boolean Cast, CastableInterface, Attribute Casting, Custom Cast, DateTime Cast, Float Cast, Integer Cast (+38 more)
+
+### Community 5 - "DB ExampleWithAppends"
+Cohesion: 0.06
 Nodes (4): DB, ExampleWithAppends, Parts, QueryLogger
 
-### Community 7 - "Relationship Loading"
-Cohesion: 0.10
-Nodes (6): {closure#54}(), {closure#57}(), {closure#60}(), {closure#61}(), {closure#62}(), {closure#63}()
+### Community 6 - "SchemaBuilder  construct()"
+Cohesion: 0.11
+Nodes (4): {closure#1}(), {closure#2}(), {closure#1}(), SchemaBuilder
 
-### Community 8 - "Blueprint Examples"
+### Community 11 - "hydrateRow() prepareSql()"
 Cohesion: 0.08
-Nodes (8): {closure#1}(), {closure#2}(), ExampleWithAppends, Parts, Product, Review, User, SchemaBuilder
+Nodes (11): {closure#16}(), {closure#17}(), {closure#18}(), {closure#19}(), {closure#2}(), {closure#29}(), {closure#3}(), {closure#5}() (+3 more)
 
-### Community 14 - "Collection Transformations"
-Cohesion: 0.12
-Nodes (4): {closure#10}(), {closure#12}(), {closure#13}(), {closure#6}()
+### Community 13 - "Created Creating"
+Cohesion: 0.13
+Nodes (15): Created, Creating, Deleted, Deleting, Restored, Restoring, Retrieved, Saved (+7 more)
 
-### Community 17 - "Lifecycle Event Classes"
-Cohesion: 0.21
-Nodes (14): Created, Creating, Deleted, Deleting, Restored, Restoring, Retrieved, Saved (+6 more)
+### Community 17 - "ExampleWithAppends Parts"
+Cohesion: 0.11
+Nodes (5): ExampleWithAppends, Parts, Product, Review, User
 
-### Community 24 - "WordPress Models"
+### Community 28 - "Link Option"
 Cohesion: 0.14
-Nodes (6): Link, Option, RegistrationLog, Signup, TermMeta, WordPressModel
+Nodes (6): Link, Option, PostMeta, RegistrationLog, Signup, WordPressModel
 
-### Community 26 - "Composer Package Setup"
+### Community 29 - "Collection $dispatchesEvents"
+Cohesion: 0.17
+Nodes (13): Collection, $dispatchesEvents, EventDispatcher, Model Events, Find or Fail, MassPrunable, WPORM Model Methods, Observers (+5 more)
+
+### Community 33 - "composer.json authors"
 Cohesion: 0.17
 Nodes (11): authors, autoload, classmap, psr-4, description, license, name, MJ\\WPORM\\ (+3 more)
 
-### Community 30 - "Lazy Collection Aggregates"
+### Community 34 - "Casting and toArray() Debug Property"
+Cohesion: 0.20
+Nodes (9): Debug Property, dumpSql(), Error Logging, exists() Mid-Chain, $wpdb last_query, WPORM Query Debugging, Query Monitor, Repeatable Inspection (+1 more)
+
+### Community 38 - "Record Creation delete()"
+Cohesion: 0.22
+Nodes (8): Record Creation, Eager Loading, Global Scopes, Persistence, save(), Scope Class, ScopeInterface, Upsert
+
+### Community 40 - "average() avg()"
 Cohesion: 0.20
 Nodes (4): {closure#11}(), {closure#12}(), {closure#15}(), {closure#16}()
 
-### Community 31 - "Methods Reference"
+### Community 41 - "Aggregate Sub Selects belongsTo()"
 Cohesion: 0.20
-Nodes (10): Collection, LazyCollection Batch Processing, Mass Assignment Protection, Model, Prunable and MassPrunable, QueryBuilder, Reusable Scope Classes, Hidden and Visible Attributes (+2 more)
+Nodes (5): Aggregate Sub-Selects, Morph Map, Polymorphic Relationships, Relationships, Relationship Existence Filtering
 
-### Community 33 - "Attribute Casting Docs"
-Cohesion: 0.25
-Nodes (8): Model Attribute Casting, Built-in Cast Types, CastableInterface, Class-Based Custom Casts, DateTime Cast, JSON Cast, Unix Timestamp Cast, Attribute Casting
-
-### Community 36 - "Query Debugging"
-Cohesion: 0.43
-Nodes (6): Query Bindings Inspection, Query Debug Mode, Query Logging, Generated SQL Inspection, Query Logging and Debugging, Query Logging and Debugging
-
-### Community 38 - "Readme Feature Guide"
-Cohesion: 0.25
-Nodes (8): Mass Assignment Protection, Model-Based Data Access, Model Events and Observers, Query Builder, Soft Deletes, Transactions, WordPress Core Table Models, WPORM
-
-### Community 39 - "Schema Definition Docs"
-Cohesion: 0.29
-Nodes (6): ColumnDefinition, Column Modifiers, SchemaBuilder, Column Change and Position Modifiers, SchemaBuilder and Blueprint Operations, Schema Management
-
-### Community 40 - "Documentation Index"
-Cohesion: 0.43
-Nodes (7): Blueprint Column Types Documentation, WPORM Cast Types Documentation, DB Table Query Documentation, QueryBuilder Debugging Documentation, Model Methods Documentation, WPORM Documentation, WordPress Core Models Documentation
-
-### Community 43 - "Relationship Feature Docs"
-Cohesion: 0.29
-Nodes (6): Composite-Key Relationships, Eager Loading, Relationship Aggregate Subqueries, Relationship Existence Filtering, Model Relationships, Eager-Loaded Relationship Counts
-
-### Community 44 - "Readme Relations and Loading"
-Cohesion: 0.29
-Nodes (5): Collections, Eager Loading, Polymorphic Morph Map, Raw Table Queries, Eloquent-Style Relationships
-
-### Community 49 - "Derived Table Queries"
+### Community 55 - "Attribute Accessors and Mutators Attribute"
 Cohesion: 0.33
-Nodes (4): Derived Tables, QueryBuilder, WordPress $wpdb, Raw Table Queries with DB::table()
+Nodes (6): Attribute Accessors and Mutators, Attribute Utilities, Dirty Tracking, Hidden and Visible Attributes, Mass Assignment Protection, Touches
 
-### Community 54 - "WordPress Core Integration"
+### Community 56 - "JOIN Clauses Query API"
+Cohesion: 0.33
+Nodes (6): JOIN Clauses, Query API, Raw SQL Expressions, Subqueries, UNION Queries, WHERE Clauses
+
+### Community 58 - "WordPress Core Models WordPress Core"
 Cohesion: 0.40
 Nodes (5): WordPress Core Models, WordPress Core Model Relationships, Multisite Table Resolution, WordPress Domain APIs, WordPressModel Base Class
 
-### Community 56 - "Project Agent Guidelines"
+### Community 60 - "Batch Processing chunk()"
+Cohesion: 0.40
+Nodes (3): Batch Processing, lazy(), LazyCollection
+
+### Community 62 - "Composer PSR 4 Autoloading WordPress"
 Cohesion: 0.50
 Nodes (3): Composer PSR-4 Autoloading, WordPress $wpdb API, WPORM
 
-### Community 66 - "Blueprint Schema Concepts"
+### Community 71 - "Blueprint Column Types Foreign Key"
 Cohesion: 0.67
 Nodes (3): Blueprint Column Types, Foreign Key Column Types, Timestamp and Soft-Delete Columns
 
+## Ambiguous Edges - Review These
+- `Model Events` → `MassPrunable`  [AMBIGUOUS]
+  Methods.md · relation: rationale_for
+
 ## Knowledge Gaps
-- **35 isolated node(s):** `Repository Guidelines`, `QueryBuilder Debugging Documentation`, `WordPress Core Models Documentation`, `WordPress $wpdb API`, `Composer PSR-4 Autoloading` (+30 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 381 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **59 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+- **81 isolated node(s):** `Repository Guidelines`, `WordPress $wpdb API`, `Composer PSR-4 Autoloading`, `Blueprint Column Types Documentation`, `ColumnDefinition` (+76 more)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 391 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **76 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Model` connect `Models and Scopes` to `Shared Query Utilities`, `Database Facade`, `Eloquent Collections`, `Relationship Loading`, `Blueprint Examples`, `Model Query API`, `Blueprint SQL Types`, `Model Persistence Events`, `Model Attributes and Casts`, `Mass Assignment and Casting`, `Model Relationships`, `Model Lookup Exceptions`, `WordPress Models`, `Pivot Models`, `Model Boot and Events`, `Pagination and Iteration`, `Relationship Query Example`, `Conditional Query Example`, `Query Scopes`, `Composite Relationship Example`, `Review Relationship Example`, `Product Relationship Example`, `Product Model Example`, `Truncate Example`?**
-  _High betweenness centrality (0.477) - this node is a cross-community bridge._
-- **Are the 2 inferred relationships involving `Blueprint` (e.g. with `.create()` and `.table()`) actually correct?**
-  _`Blueprint` has 2 INFERRED edges - model-reasoned connections that need verification._
-- **What connects `Repository Guidelines`, `QueryBuilder Debugging Documentation`, `WordPress Core Models Documentation` to the rest of the system?**
-  _35 weakly-connected nodes found - possible documentation gaps or missing edges._
-- **Should `Query Builder Closures` be split into smaller, more focused modules?**
-  _Cohesion score 0.030303030303030304 - nodes in this community are weakly interconnected._
-- **Why does `QueryBuilder` connect `Query Builder Core` to `Query Builder Closures`, `Query Mutations`, `Shared Query Utilities`, `Models and Scopes`, `Database Facade`, `Relationship Loading`, `Lazy Collections`, `Query Execution`, `Query Constraints`, `Derived Table Queries`, `Query Scopes`, `Model Relationships`, `Model Lookup Exceptions`, `Pagination and Iteration`?**
-  _High betweenness centrality (0.321) - this node is a cross-community bridge._
-- **Are the 4 inferred relationships involving `Collection` (e.g. with `.collect()` and `.eagerLoadRelation()`) actually correct?**
-  _`Collection` has 4 INFERRED edges - model-reasoned connections that need verification._
-- **Should `Query Builder Core` be split into smaller, more focused modules?**
-  _Cohesion score 0.04915254237288136 - nodes in this community are weakly interconnected._
+- **Why does `Model` connect `DynamicWhereUser DemoProduct` to `ChildEntry Entry`, `DB ExampleWithAppends`, `SchemaBuilder  construct()`, `Collection after()`, `all()  call()`, `Created Creating`, `ExampleWithAppends Parts`, `class basename() belongsTo()`, `date() bootIfNotBooted()`, `applyGlobalScopes() getGlobalScopes()`, `create() firstOrCreate()`, `MassAssignmentException ModelNotFoundException`, `Link Option`, `delete() deletePermanently()`, `Pivot  construct()`, `datetime() foreign()`, `convert to pascal case() applyVisibility()`, `castGet() decrement()`, `User booted()`, `WREPost WREUser`, `User WhenExample.php`, `Scope ScopeInterface`, `ExampleSpecialist ExampleSpecialistSpeciality`, `Review product()`, `Product reviews()`, `Product Product.php`, `TruncateItem TruncateExample.php`?**
+  _High betweenness centrality (0.429) - this node is a cross-community bridge._
+- **Are the 5 inferred relationships involving `Collection` (e.g. with `.collect()` and `.toArray()`) actually correct?**
+  _`Collection` has 5 INFERRED edges - model-reasoned connections that need verification._
+- **What connects `Repository Guidelines`, `WordPress $wpdb API`, `Composer PSR-4 Autoloading` to the rest of the system?**
+  _81 weakly-connected nodes found - possible documentation gaps or missing edges._
+- **Should `QueryBuilder addIn()` be split into smaller, more focused modules?**
+  _Cohesion score 0.05084745762711865 - nodes in this community are weakly interconnected._
+- **Why does `QueryBuilder` connect `QueryBuilder addIn()` to `ChildEntry Entry`, `validateOperator() having()`, `Helpers renameColumn()`, `implode() validateConsistentColumns()`, `LazyCollection all()`, `hydrateRow() prepareSql()`, `buildJoinClause() decrement()`, `createSub() from()`, `class basename() belongsTo()`, `applyGlobalScopes() getGlobalScopes()`, `create() firstOrCreate()`, `addExists() applyRelationExistenceClause()`, `buildWhereClause() compileConditions()`, `Scope ScopeInterface`, `MassAssignmentException ModelNotFoundException`, `addDefaultPageOrder() chunk()`?**
+  _High betweenness centrality (0.375) - this node is a cross-community bridge._
+- **Should `Blueprint addColumn()` be split into smaller, more focused modules?**
+  _Cohesion score 0.07380520266182698 - nodes in this community are weakly interconnected._
+
+### Low-confidence Hints
+_AMBIGUOUS edges — the extractor was unsure. Verify before acting on these._
+
+- **What is the exact relationship between `Model Events` and `MassPrunable`?**
+  _Edge tagged AMBIGUOUS (relation: rationale_for) - confidence is low._
